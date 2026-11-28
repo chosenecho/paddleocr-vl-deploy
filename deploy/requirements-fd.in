@@ -1,0 +1,7 @@
+# Resolution starting point ONLY, not a verified lock. Select compatible versions
+# and the CUDA wheel index on the actual target GPU; install FastDeploy backend
+# dependencies using the matching PaddleOCR procedure, then validate/export.
+paddlepaddle-gpu
+paddleocr[doc-parser]
+# Install the fastdeploy backend through this PaddleOCR version's documented
+# install_genai_server_deps fastdeploy command; export records its actual packages.

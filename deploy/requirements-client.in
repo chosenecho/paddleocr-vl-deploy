@@ -1,0 +1,11 @@
+# Resolution starting point ONLY; no GPU/CUDA compatibility claim.
+paddlepaddle-gpu
+paddleocr[doc-parser]
+safetensors
+fastapi
+uvicorn
+httpx
+aiohttp
+pypdf
+pypdfium2
+Pillow
