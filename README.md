@@ -1,153 +1,132 @@
-# PaddleOCR-VL-1.6 High-Concurrency Deployment
+# PaddleOCR-VL 高并发部署
 
-面向单卡大显存 GPU（默认按 **RTX 4090 D 48GB** 调优）的 **PaddleOCR-VL-1.6** 高并发生产级部署方案：基于 **FastDeploy VLM 推理后端 + 多进程 GPU Worker 池 FastAPI 网关**，提供兼容 PaddleX `/layout-parsing` 的 HTTP 接口、采样参数透传、质量自动兜底护栏与断点续传批处理脚本。
+面向单机 GPU 的 PaddleOCR-VL 网关与可恢复批处理工具。多个常驻进程执行版面分析，集中调用 FastDeploy VLM；批处理客户端负责 PDF 分片、SQLite 进度、完整性校验和最终文档发布。
 
-## 为什么做这套封装
+默认配置以 48GB 显存设备为调优起点，吞吐、显存峰值和兼容版本需要在实际 GPU 上验证。
 
-直接使用单进程 `PaddleOCRVL` 或默认 `uvicorn --workers N` 部署时，常见三个瓶颈：
-
-1. **吞吐打不满**：版面分析（PP-DocLayoutV3）单进程串行成为瓶颈，FastDeploy 连续批处理吃不满；改为 **1 个异步 Master + `ProcessPoolExecutor` N 个独立 GPU Worker** 后，请求按空闲 Worker 真实调度，持续给后端 FastDeploy（`max-num-seqs=256` + CUDA Graph）喂满并发。
-2. **线上长文档质量异常难拦截**：VLM 偶尔出现重复输出死循环、漏检低字数页、或 Markdown 代码块未闭合。网关内置了单页粒度的检测与兜底重跑，不拖累同批次其他页面。
-3. **国内环境依赖冲突多**：FastDeploy 2.3.0 与高版本 `paddleformers`、`protobuf` 存在兼容冲突，且默认会访问海外源。安装脚本采用双 Conda 环境隔离 + 100% 国内镜像源（清华源 / 百度 BOS / hf-mirror）。
-
-## 架构概览
+## 处理链路
 
 ```text
-Client / batch_runner.py / paddleocr-vl-scan
-          │  HTTP POST /layout-parsing  (port 8080)
-          ▼
-┌──────────────────────────────────────────────────────────┐
-│  FastAPI Master (server_pool.py, uvicorn --workers 1)    │
-│  ├── /health (检查 Worker 池与 FastDeploy 健康状态)      │
-│  └── ProcessPoolExecutor (spawn, 默认 OCR_WORKERS=6)     │
-│        ├── GPU Worker 1 ─┐                               │
-│        ├── GPU Worker 2 ─┼─► PaddleOCRVL(v1.6)           │
-│        └── GPU Worker N ─┘   (版面分析 + 质量护栏/重试)   │
-└──────────────────────────┬───────────────────────────────┘
-                           │ OpenAI-compatible HTTP (127.0.0.1:8118/v1)
-                           ▼
-┌──────────────────────────────────────────────────────────┐
-│  FastDeploy VLM Server (PaddleOCR-VL-1.6-0.9B, BF16)     │
-│  gpu-memory-utilization=0.45 | max-num-seqs=256 | CUDAGraph
-└──────────────────────────────────────────────────────────┘
+batch_runner / HTTP client
+    → FastAPI：请求体限制、就绪检查、有界等待队列
+    → spawn GPU Worker：输入预检、版面分析、逐页质量与有限重试
+    → FastDeploy：集中 VLM 推理
+    → 分片校验、图片与质量记录、原子发布、可恢复文档合并
 ```
 
-## 核心特性
+## 提供什么
 
-- **完整参数透传**：`/layout-parsing` 暴露 PaddleX 版面/格式参数及 VLM 采样参数（`repetitionPenalty`、`temperature`、`topP`、`maxNewTokens`、`minPixels`、`maxPixels`、`vlmExtraArgs`）。
-- **重复幻觉自动调参重试**：自动识别单字刷屏、连续重复行、长行占比异常、连续子串死循环（跳过正常 Markdown 表格分隔线），仅对异常单页阶梯提升 `repetition_penalty` / `temperature` 重跑；若调用方已显式传入 `repetitionPenalty`，默认尊重调用方参数不重复重试。
-- **低字数页 (`LOW_TEXT_PAGE`) 检测与兜底**：统计去除图片/HTML 标签后的有效字数 `effectiveChars`；非空白页低于阈值（默认 `30`）时，自动依次尝试放宽版面检测阈值与整页识别兜底，空白页直接标记跳过以节省算力。
-- **代码块自动闭合**：自动检测页尾未闭合的 CommonMark 围栏代码块（```` ``` ```` / `~~~`）并补全闭合标记。
-- **可断点续传的大规模批处理**：[`deploy/batch_runner.py`](deploy/batch_runner.py) 支持 PDF 自动分片、SQLite (`progress.db`) 进度落盘、失败重试、死信隔离与最终 Markdown 合并。
+- `/layout-parsing` 支持本地路径、HTTP(S) URL、Base64 及常用 PaddleX 参数。
+- 限制请求字节数、文件数、页数、图片像素和等待队列；忙碌时返回 503 和 `Retry-After`。
+- 所有 Worker 主动报告初始化结果，进程池损坏时撤销就绪并退出实例，交给进程管理器重启。
+- 页面重复和低字数兜底共享额外推理预算；兜底失败保留原有效候选，记录全部尝试。
+- 输入 SHA-256、识别配置和分片策略参与任务身份，防止修改输入或参数后静默复用旧结果。
+- 核验预期页数、实际页数及产物校验和后提交完成状态；图片、质量标记和重试记录随结果落盘。
+- 分片完成后可重复生成最终文档；重跑也会修复缺失或损坏的产物。
+- systemd 模板实例独立管理 FastDeploy 和网关进程组，批处理客户端独立运行。
 
-## 目录结构
+## 目录
 
 ```text
-.
-├── deploy/
-│   ├── 01_install.sh          # 双 Conda 环境隔离安装（国内镜像 + 版本锁定）
-│   ├── fastdeploy_config.yml  # FastDeploy 推理配置（默认按 48GB GPU 调优）
-│   ├── server_pool.py         # FastAPI 多进程 GPU 池网关 + 质量护栏
-│   ├── start_services.sh      # 一键拉起 FastDeploy(8118) + Gateway(8080)
-│   ├── stop_services.sh       # 彻底停止网关、Worker 与 FastDeploy
-│   ├── bench_test.py          # 单页并发与批处理满载吞吐压测脚本
-│   └── batch_runner.py        # 基于 SQLite 断点续传的大规模 PDF/图片批处理客户端
-└── docs/
-    ├── API.md                 # 接口参数、返回字段、质量标记与调用示例
-    └── DEPLOYMENT.md          # 安装部署、显存调优（24GB/48GB）、多节点与排错指南
+deploy/
+  server_pool.py          HTTP 参数和识别编排
+  worker_pool.py          有界准入、池健康、关闭
+  input_files.py          有限下载及文件/页面预检
+  quality.py              质量判定、候选选择和重试预算
+  batch_runner.py         扫描、并发请求及恢复编排
+  task_store.py           任务身份、SQLite 状态和输出锁
+  artifacts.py            页面/图片/清单和结果发布
+  run_service.py          部署配置、前台运行及 systemd 管理
+  systemd/                两个模板服务单元
+  dependency_lock.py      GPU 验证后导出及复验依赖锁
+  smoke_inference.py      接现有 FastDeploy 执行真实样本推理
+  requirements-*.in       目标环境解析的依赖起点
+  ocr.env.example         实例配置示例
+  bench_test.py           实际页数、尾延迟、失败率和显存采样
 ```
 
-## 快速开始
+## 开发验证
 
-### 前置要求
-
-- Linux + NVIDIA GPU（CUDA 12.6+ 驱动；默认配置针对 **48GB 显存**，24GB 显存调优见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)）
-- Miniconda / Conda（脚本默认位于 `/root/miniconda3/bin`）
-- 磁盘空间 `>= 25 GB`（默认安装与缓存目录为 `/root/autodl-tmp/ocr_deploy`，不占用系统盘 `/`）
-
-### 1. 上传并安装环境
-
-将仓库上传到目标服务器后，放置配置文件与脚本并运行安装：
+Python 3.10+。在开发环境安装 HTTP、文档和图像依赖后运行测试，不需要 GPU：
 
 ```bash
-BASE=/root/autodl-tmp/ocr_deploy
-mkdir -p "$BASE"/{config,scripts}
+python -m pip install fastapi httpx aiohttp pypdf Pillow numpy
+python -m unittest discover -s tests -v
+```
+
+部分纯逻辑测试可独立运行；HTTP 测试在缺少相关依赖时显式跳过。真实 GPU、FastDeploy 和 Linux 服务验收需在目标机器执行。
+
+## 部署入口
+
+运行目标为 Linux、NVIDIA GPU 和经过验证的 Paddle/FastDeploy 环境。请完整复制运行目录，新模块须与入口脚本一同部署：
+
+```bash
+BASE=/opt/ocr
+mkdir -p "$BASE/scripts" "$BASE/config"
+cp -a deploy/. "$BASE/scripts/"
 cp deploy/fastdeploy_config.yml "$BASE/config/"
-cp deploy/01_install.sh deploy/server_pool.py deploy/start_services.sh \
-   deploy/stop_services.sh deploy/batch_runner.py deploy/bench_test.py "$BASE/scripts/"
-chmod +x "$BASE/scripts/"*
-
-# 创建 fd_server / ocr_client 两个独立 Conda 环境并安装依赖
-bash "$BASE/scripts/01_install.sh"
 ```
 
-### 2. 启动与停止服务
+仓库提供依赖起点与导出工具。完整的 `requirements-*.lock.txt` 及元数据需在实际 GPU 环境完成依赖检查和样本推理后生成，当前仓库不附带未经验证的锁定组合。环境准备、锁定导出和安装步骤见[部署指南](docs/DEPLOYMENT.md)。
+
+已有环境时，可在两个终端或容器进程中前台运行：
 
 ```bash
-# 启动 FastDeploy (127.0.0.1:8118) + OCR 网关 (0.0.0.0:8080)
-# 首次启动会自动从百度 BOS 下载约 2GB 权重
-bash /root/autodl-tmp/ocr_deploy/scripts/start_services.sh
-
-# 停止全部服务
-bash /root/autodl-tmp/ocr_deploy/scripts/stop_services.sh
+python3 /opt/ocr/scripts/run_service.py --env-file /etc/ocr/default.env run fastdeploy
+python3 /opt/ocr/scripts/run_service.py --env-file /etc/ocr/default.env run gateway
 ```
 
-> 可通过环境变量覆盖默认启动参数，例如：`OCR_WORKERS=4 OCR_API_PORT=8080 VLM_PORT=8118 bash start_services.sh`。
-
-### 3. 健康检查与调用示例
+长期运行采用模板服务，先按[配置示例](deploy/ocr.env.example)创建 `/etc/ocr/default.env` 并安装两个单元：
 
 ```bash
-# 健康检查（返回后端状态、Worker 数及已开启特性）
-curl -s http://127.0.0.1:8080/health
-
-# 识别单张图片或 PDF（支持本地路径、HTTP(S) URL、Base64）
-curl -s -X POST http://127.0.0.1:8080/layout-parsing \
-  -H "Content-Type: application/json" \
-  -d '{
-    "file": "/path/to/demo.png",
-    "fileType": 1,
-    "repetitionPenalty": 1.15,
-    "temperature": 0.1,
-    "topP": 0.9,
-    "returnPrunedResult": false
-  }'
+sudo install -D -m 0644 deploy/systemd/ocr-fastdeploy@.service /etc/systemd/system/ocr-fastdeploy@.service
+sudo install -D -m 0644 deploy/systemd/ocr-gateway@.service /etc/systemd/system/ocr-gateway@.service
+sudo systemctl daemon-reload
+sudo bash /opt/ocr/scripts/start_services.sh default
+curl -f http://127.0.0.1:8080/ready
+sudo bash /opt/ocr/scripts/stop_services.sh default
 ```
 
-通过 SSH 端口转发从本机安全访问单机或多机节点：
+## 批处理
+
+下面的输入路径和临时分片路径需要对网关可见，适合客户端和网关同机运行：
 
 ```bash
-# 节点 1 -> 本地 8080
-ssh -N -L 8080:127.0.0.1:8080 <your-ocr-node-1>
-
-# 节点 2 -> 本地 8081（多机并行分流）
-ssh -N -L 8081:127.0.0.1:8080 <your-ocr-node-2>
+/opt/ocr/envs/ocr_client/bin/python /opt/ocr/scripts/batch_runner.py \
+  --input-dir /data/documents --output-dir /data/ocr-output \
+  --server-url http://127.0.0.1:8080 --concurrency 8 --chunk-pages 10 \
+  --save-images --save-json --model-version YOUR_IMMUTABLE_MODEL_REVISION
 ```
 
-### 4. 吞吐压测与批量处理
+用相同参数重跑即可检查与恢复。仅修复最终产物、不发送识别请求：
 
 ```bash
-PY=/root/autodl-tmp/ocr_deploy/envs/ocr_client/bin/python
-
-# 单页并发 + 批处理满载压测
-"$PY" /root/autodl-tmp/ocr_deploy/scripts/bench_test.py --server-url http://127.0.0.1:8080
-
-# 大规模 PDF/图片断点续传批处理（支持中断后直接重跑续传）
-"$PY" /root/autodl-tmp/ocr_deploy/scripts/batch_runner.py \
-  --input-dir /path/to/pdfs \
-  --output-dir /path/to/output \
-  --server-url http://127.0.0.1:8080 \
-  --concurrency 12 \
-  --chunk-pages 10
+python deploy/batch_runner.py --output-dir /data/ocr-output --finalize-only
 ```
 
-## 详细文档
+结果位于 `output/runs/<run_id>/documents/<document_id>/`；`documents.json` 记录原相对路径映射。Markdown、逐页记录、图片和校验清单放在同一文档目录。旧进度库先备份并标为未验证，新版默认重算；旧文件保留。
 
-- **接口与质量护栏说明**：[`docs/API.md`](docs/API.md) — 完整请求/响应字段、采样参数校验、重复幻觉重试策略、`LOW_TEXT_PAGE` 判定与 Python 客户端示例
-- **部署、显存调优与排错**：[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — 依赖锁定原因、48GB/24GB 显存配比、环境变量清单、多机部署与常见问题
+崩溃窗口内允许同一分片重新推理，产物按任务身份幂等发布。调整模型时请同步更新 `--model-version`。
 
-## 配套客户端
+## 接口与测量
 
-- **[`chosenecho/paddleocr-vl-scan`](https://github.com/chosenecho/paddleocr-vl-scan)**：本地多节点批量 PDF 扫描客户端。单台 GPU 本机跑文件直接用 `deploy/batch_runner.py` 即可；需要本地经 SSH 隧道调度多台节点、扫前逐页预检（`book-quality`）、`tar | ssh` 预暂存、本地原 PDF 彩色裁图或 SQLite 质量追踪时，用 `paddleocr-vl-scan`。
+```bash
+curl -f http://127.0.0.1:8080/live
+curl -f http://127.0.0.1:8080/status
+curl -X POST http://127.0.0.1:8080/layout-parsing \
+  -H 'Content-Type: application/json' \
+  -d '{"file":"/data/sample.png","returnPrunedResult":false}'
+
+python deploy/bench_test.py --input-dir /data/benchmark \
+  --batch-size 2 --upload --report benchmark.json
+```
+
+压测按成功且完整的实际返回页数计吞吐，输出 P50/P95、失败率、重试次数；`--sample-gpu` 仅采样运行压测的本机 GPU。样本总页数必须满足网关限制。
+
+- [接口参考](docs/API.md)
+- [部署、迁移及验收](docs/DEPLOYMENT.md)
+- [修改方案与实施阶段](docs/MODIFICATION_PLAN.md)
+- [配套多节点客户端 paddleocr-vl-scan](https://github.com/chosenecho/paddleocr-vl-scan)：独立仓库，本项目改动未同步修改其源码。
 
 ## License
 
