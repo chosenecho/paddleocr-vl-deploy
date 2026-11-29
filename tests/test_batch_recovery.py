@@ -52,6 +52,18 @@ class BatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
         finally:
             conn.close()
 
+    async def test_log_id_is_task_id_and_stable_across_retries(self):
+        payloads = []
+        async def backend(payload):
+            payloads.append(payload)
+            if len(payloads) == 1:
+                raise HTTPFailure(503, "busy")
+            return good_response()
+        await run_batch(self.args(), backend, self.no_sleep)
+        with self.database() as conn:
+            task_id = conn.execute("SELECT task_id FROM tasks").fetchone()[0]
+        self.assertEqual([p.get("logId") for p in payloads], [task_id, task_id])
+
     async def test_done_restart_deleted_final_and_finalize_without_http(self):
         result = await run_batch(self.args(), self.backend)
         self.assertEqual(self.calls, 1)

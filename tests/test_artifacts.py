@@ -59,6 +59,38 @@ class ArtifactTests(unittest.TestCase):
         self.assertTrue((final / page["images"][0]).is_file())
         self.assertTrue(self.artifacts.validate(final, 1, "doc"))
 
+    def test_image_targets_are_rewritten_once_without_changing_text(self):
+        data = base64.b64encode(png()).decode()
+        # A source name can overlap another name or even an emitted target.
+        emitted_name = "images/c00000_p000001_0000.png"
+        for names in (("a.png", "aa.png"), ("aa.png", "a.png"), ("a.png", emitted_name)):
+            with self.subTest(names=names):
+                first, second = names
+                text = (f"Names: {first}, {second}. [download]({first})\n"
+                        f"![first {first}]({first})\n![second]({second})\n![again]({first})")
+                self.artifacts.publish_chunk(
+                    self.task, response(text, dict.fromkeys(names, data)), True)
+                chunk = self.artifacts.chunk_dir(self.task)
+                page = json.loads((chunk / "pages.json").read_text())[0]
+                target_first, target_second = page["images"]
+                expected = (f"Names: {first}, {second}. [download]({first})\n"
+                            f"![first {first}]({target_first})\n![second]({target_second})\n"
+                            f"![again]({target_first})")
+                self.assertEqual(page["markdown"], expected)
+                self.assertEqual((chunk / "content.md").read_text(), expected)
+                self.artifacts.publish_document(self.doc, [self.task])
+                final = self.artifacts.document_dir(self.doc)
+                self.assertEqual((final / "content.md").read_text(), expected)
+                for target in page["images"]:
+                    self.assertEqual((final / target).read_bytes(), png())
+
+    def test_generated_target_does_not_mask_missing_source_image(self):
+        data = base64.b64encode(png()).decode()
+        text = "![known](a.png)\n![missing](images/c00000_p000001_0000.png)"
+        with self.assertRaisesRegex(ResultError, "Unresolved markdown image"):
+            self.artifacts.publish_chunk(self.task, response(text, {"a.png": data}), True)
+        self.assertFalse(self.artifacts.chunk_dir(self.task).exists())
+
     def test_corrupt_images_and_missing_references(self):
         for images in ({"x.png": "%%bad"}, {"x.png": base64.b64encode(png()[:-6]).decode()}, {}):
             with self.assertRaises(ResultError):

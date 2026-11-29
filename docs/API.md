@@ -56,6 +56,8 @@
 
 调用方断开时，尚在等待的任务会移除；已经执行的任务继续占用执行槽，直至实际结束。HTTP 超时不表示 GPU 工作已终止，立即重新提交可能产生额外推理。
 
+批处理客户端使用已有 `logId` 字段传递持久化 `task_id`，同一任务重试时保持一致。结构化日志可按 `logId` 关联：`pool_request_complete` 包含 `workerPid`、`queueSec`（准入至提交执行器）和 `executionSec`（提交执行器至完成）；Worker 的 `ocr_started`、`ocr_complete`、`ocr_failed` 包含进程关联信息。网关 `request_complete` 记录总耗时及 Worker 信息；质量重试的 `quality_retry`、`quality_selection` 还记录 `pageIndex`、触发原因、尝试状态和最终选择诊断，不记录页面正文。
+
 ### 请求参数
 
 #### 输入与输出控制

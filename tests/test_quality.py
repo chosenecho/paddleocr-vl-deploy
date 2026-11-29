@@ -1,6 +1,7 @@
 """Quality policy tests exercise the public seam without PaddleOCR or numpy."""
 
 import unittest
+import json
 
 from deploy.quality import (
     QualityOptions,
@@ -89,6 +90,21 @@ class QualityHelpersTest(unittest.TestCase):
 
 
 class PageQualityTest(unittest.TestCase):
+    def test_retry_logs_reason_failures_and_final_selection_without_text(self):
+        retry = Retry(RuntimeError('temporary failure'), candidate(GOOD))
+        with self.assertLogs('ocr.quality', level='INFO') as captured:
+            page = self.run_page(LOOP, retry, log_context={'logId': 'task', 'workerPid': 123, 'pageIndex': 2})
+        events = [json.loads(record.getMessage()) for record in captured.records]
+        attempts = [e for e in events if e['event'] == 'quality_retry']
+        self.assertEqual([e['status'] for e in attempts], ['error', 'ok'])
+        self.assertEqual([e['reason'] for e in attempts], ['repetition', 'repetition'])
+        self.assertEqual([e['selected'] for e in attempts], [False, True])
+        self.assertEqual(events[-1]['selectedAttempt'], page['qualityDetails']['selectedAttempt'])
+        self.assertEqual(events[-1]['selectionReason'], 'repetition_resolved')
+        for event in events:
+            self.assertEqual((event['logId'], event['workerPid'], event['pageIndex']), ('task', 123, 2))
+            self.assertNotIn(GOOD, json.dumps(event))
+
     def run_page(self, text, retry=None, **kwargs):
         kwargs.setdefault("page_image", FakeImage())
         return process_page_quality(candidate(text), retry, **kwargs)

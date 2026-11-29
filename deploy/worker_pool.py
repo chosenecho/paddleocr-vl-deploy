@@ -12,10 +12,15 @@ from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 import inspect
+import json
+import logging
+
 import multiprocessing as mp
 import os
 import queue
 from typing import Any, Callable
+
+logger = logging.getLogger('ocr.pool')
 
 
 class PoolUnavailable(RuntimeError):
@@ -220,15 +225,27 @@ class WorkerPool:
             except Exception as exc:
                 self._loop.call_exception_handler({'message': 'on_broken callback failed', 'exception': exc})
 
+    def _log_request(self, req, event, **details):
+        # OCR payloads carry correlation without consuming submit kwargs, which
+        # belong to the submitted callable. Other pool users need no metadata.
+        payload = req.args[0] if req.args and isinstance(req.args[0], dict) else {}
+        now = asyncio.get_running_loop().time()
+        logger.info(json.dumps({"event": event, "logId": payload.get("logId"),
+                                "queueSec": (req.started if req.started is not None else now) - req.enqueued,
+                                "executionSec": now - req.started if req.started is not None else 0,
+                                **details}))
+
     async def submit(self, fn, *args, **kwargs):
+        req = _Request(fn, args, kwargs, asyncio.get_running_loop().create_future(), asyncio.get_running_loop().time())
         if not self.ready:
+            self._log_request(req, 'pool_request_rejected', reason='unavailable')
             self._counts['rejected'] += 1
             raise PoolUnavailable(self._failure or 'pool is ' + self._state)
         if len(self._running) >= self.max_workers and len(self._queue) >= self.max_queued_requests:
             self._counts['rejected'] += 1
             self._counts['queue_full'] += 1
+            self._log_request(req, 'pool_request_rejected', reason='queue_full')
             raise QueueFull('worker waiting queue is full')
-        req = _Request(fn, args, kwargs, self._loop.create_future(), self._loop.time())
         self._idle.clear()
         if len(self._running) < self.max_workers:
             self._dispatch(req)
@@ -238,6 +255,7 @@ class WorkerPool:
         try:
             return await asyncio.shield(req.result)
         except asyncio.CancelledError:
+            self._log_request(req, 'pool_request_cancelled', running=req.started is not None)
             self._counts['cancelled'] += 1
             if req in self._queue:
                 self._queue.remove(req)
@@ -256,6 +274,7 @@ class WorkerPool:
         self._queue.remove(req)
         self._counts['queue_timeouts'] += 1
         self._counts['rejected'] += 1
+        self._log_request(req, 'pool_request_rejected', reason='queue_timeout')
         req.result.set_exception(QueueTimeout('worker queue wait timed out'))
         self._update_idle()
 
@@ -285,12 +304,15 @@ class WorkerPool:
         try:
             result = future.result()
         except BaseException as exc:
+            self._log_request(req, 'pool_request_failed', errorType=type(exc).__name__)
             self._counts['failed'] += 1
             if isinstance(exc, BrokenProcessPool):
                 self._break(str(exc))
             if not req.result.done():
                 req.result.set_exception(exc)
         else:
+            worker_pid = result.get('result', {}).get('workerPid') if isinstance(result, dict) and isinstance(result.get('result'), dict) else None
+            self._log_request(req, 'pool_request_complete', workerPid=worker_pid)
             self._counts['completed'] += 1
             if not req.result.done():
                 req.result.set_result(result)
@@ -300,6 +322,7 @@ class WorkerPool:
                 self._counts['queue_timeouts'] += 1
                 self._counts['rejected'] += 1
                 waiting.timer.cancel()
+                self._log_request(waiting, 'pool_request_rejected', reason='queue_timeout')
                 waiting.result.set_exception(QueueTimeout('worker queue wait timed out'))
             else:
                 self._dispatch(waiting)

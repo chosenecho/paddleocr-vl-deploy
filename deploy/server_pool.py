@@ -56,6 +56,7 @@ _pool: Optional[WorkerPool] = None
 
 def _worker_init(config: Dict[str, Any]):
     global _worker_pipeline
+    logging.basicConfig(level=logging.INFO)
     warnings.filterwarnings("ignore")
     from paddleocr import PaddleOCRVL
     kwargs = {
@@ -182,8 +183,24 @@ def _request_option(req, key, default):
 
 
 def _worker_predict(req_dict: Dict[str, Any]) -> Dict[str, Any]:
+    # Preserve the callable and response contract, including direct worker calls.
+    req_dict = dict(req_dict)
+    req_dict["logId"] = req_dict.get("logId") or uuid.uuid4().hex
+    started = time.perf_counter()
+    context = {"logId": req_dict["logId"], "workerPid": os.getpid()}
+    logger.info(json.dumps({"event": "ocr_started", **context}))
+    try:
+        return _worker_predict_impl(req_dict)
+    except Exception as exc:
+        logger.exception(json.dumps({"event": "ocr_failed", **context,
+                                     "executionSec": round(time.perf_counter() - started, 3),
+                                     "errorType": type(exc).__name__}))
+        raise
+
+
+def _worker_predict_impl(req_dict: Dict[str, Any]) -> Dict[str, Any]:
     t0 = time.perf_counter()
-    log_id = req_dict.get("logId") or uuid.uuid4().hex
+    log_id = req_dict["logId"]
     return_md_images = bool(req_dict.get("returnMarkdownImages", False))
     return_pruned = bool(req_dict.get("returnPrunedResult", True))
     pretty = _request_option(req_dict, "prettifyMarkdown", True)
@@ -219,7 +236,8 @@ def _worker_predict(req_dict: Dict[str, Any]) -> Dict[str, Any]:
                                                   return_md_images, return_pruned, pretty, formula)
 
             page = process_page_quality(initial, retry if page_image is not None else None,
-                                        page_image=page_image, predict_kwargs=predict_kwargs, options=options)
+                                        page_image=page_image, predict_kwargs=predict_kwargs, options=options,
+                                        log_context={"logId": log_id, "workerPid": os.getpid(), "pageIndex": index})
             page["pageIndex"] = index
             pages.append(page)
         if len(pages) != expected:
@@ -455,6 +473,8 @@ async def layout_parsing(req: LayoutParsingRequest, request: Request):
             raise HTTPException(499, detail="Caller disconnected; already running work retains its slot")
         result = await job
         logger.info(json.dumps({"event": "request_complete", "logId": payload["logId"],
+                                "workerPid": result.get("result", {}).get("workerPid"),
+                                "executionSec": result.get("result", {}).get("elapsedSec"),
                                 "totalSec": round(time.perf_counter() - started, 3)}))
         return result
     except (QueueFull, QueueTimeout, PoolUnavailable, BrokenProcessPool) as exc:

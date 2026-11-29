@@ -7,9 +7,14 @@ or swallowed here. This module imports neither the OCR runtime nor the gateway.
 """
 
 import re
+import json
+import logging
+
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
+
+logger = logging.getLogger('ocr.quality')
 
 Candidate = Tuple[str, Optional[Dict[str, str]], Any]
 _RE_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -160,6 +165,7 @@ def process_page_quality(
     page_image: Any = None,
     predict_kwargs: Optional[Dict[str, Any]] = None,
     options: Optional[QualityOptions] = None,
+    log_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Return gateway page fields plus diagnostic ``qualityDetails``.
 
@@ -270,6 +276,15 @@ def process_page_quality(
         flags.append("CODE_BLOCK_AUTO_CLOSED")
     for attempt in attempts:
         attempt["selected"] = attempt["attempt"] == selected_attempt
+    context = {key: value for key, value in (log_context or {}).items()
+               if key in ('logId', 'workerPid', 'pageIndex')}
+    for attempt in attempts:
+        logger.info(json.dumps({**context, **attempt, 'event': 'quality_retry'}))
+    if attempts:
+        logger.info(json.dumps({**context, 'event': 'quality_selection',
+                                'selectedAttempt': selected_attempt,
+                                'selectionReason': selection_reason,
+                                'original': original, 'final': final, 'qualityFlags': flags}))
     retry_info = None
     if attempts:
         retry_info = {

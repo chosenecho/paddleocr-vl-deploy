@@ -3,6 +3,7 @@ import asyncio
 from concurrent.futures import Future
 from concurrent.futures.process import BrokenProcessPool
 import os
+import json
 import unittest
 
 from deploy.worker_pool import WorkerPool, QueueFull, QueueTimeout, PoolUnavailable
@@ -64,6 +65,29 @@ class WorkerPoolTests(unittest.IsolatedAsyncioTestCase):
     async def tick(self):
         for _ in range(4):
             await asyncio.sleep(0)
+
+    async def test_request_logs_include_queue_execution_and_worker_identity(self):
+        pool = await self.make_pool(max_workers=1)
+        with self.assertLogs('ocr.pool', level='INFO') as captured:
+            one = asyncio.create_task(pool.submit(identity, {'logId': 'first'}))
+            two = asyncio.create_task(pool.submit(identity, {'logId': 'second'}))
+            await self.tick()
+            # Advance this request's admission timestamp deterministically; the
+            # Windows event-loop clock can report identical times for fast jobs.
+            pool._queue[0].enqueued -= 1
+            pool._executor.complete(0, {'result': {'workerPid': 123}})
+            await one
+            await self.tick()
+            pool._executor.complete(1, {'result': {'workerPid': 124}})
+            await two
+        events = [json.loads(record.getMessage()) for record in captured.records]
+        complete = [e for e in events if e['event'] == 'pool_request_complete']
+        self.assertEqual([e['logId'] for e in complete], ['first', 'second'])
+        self.assertEqual([e['workerPid'] for e in complete], [123, 124])
+        for event in complete:
+            self.assertGreaterEqual(event['queueSec'], 0)
+            self.assertGreaterEqual(event['executionSec'], 0)
+        self.assertGreaterEqual(complete[1]['queueSec'], 1)
 
     async def test_bounded_queue_and_slots(self):
         pool = await self.make_pool(max_workers=1, max_queued_requests=1)

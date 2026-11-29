@@ -186,6 +186,7 @@ class Artifacts:
                         image_map = page["markdown"].get("images") or {}
                         if not isinstance(image_map, dict):
                             raise ResultError("Invalid markdown images")
+                        image_targets = {}
                         for image_idx, (name, encoded) in enumerate(image_map.items()):
                             if not isinstance(name, str) or not name:
                                 raise ResultError("Invalid image name")
@@ -196,11 +197,18 @@ class Artifacts:
                                 stream.write(data)
                                 stream.flush()
                                 os.fsync(stream.fileno())
-                            text = text.replace(name, rel)
+                            image_targets[name] = rel
                             images.append(rel)
-                        for reference in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", text):
-                            if reference not in images:
+
+                        def rewrite_image(match):
+                            reference = match.group(2)
+                            if reference not in image_targets:
                                 raise ResultError(f"Unresolved markdown image: {reference}")
+                            return match.group(1) + image_targets[reference] + ")"
+
+                        # Replace complete inline image targets in one pass. A source
+                        # name may overlap another name or an already emitted path.
+                        text = re.sub(r"(!\[[^\]]*\]\()([^)]+)\)", rewrite_image, text)
                     record = {"page_number": task["start_page"]+index+1, "markdown": text, "images": images,
                               "qualityFlags": page.get("qualityFlags", []), "effectiveChars": page.get("effectiveChars", len(text.strip())),
                               "retryInfo": page.get("retryInfo", {}), "qualityDetails": page.get("qualityDetails", {})}

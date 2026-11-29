@@ -201,7 +201,7 @@ async def process_pending(store, run_id, artifacts, args, backend, sleep):
                             if task["file_type"] == 0:
                                 path = await asyncio.to_thread(extract_pdf_chunk, path, task["start_page"], task["end_page"], split)
                             await asyncio.to_thread(source_matches, document)
-                            payload = {"file": path, "fileType": task["file_type"],
+                            payload = {"file": path, "fileType": task["file_type"], "logId": task["task_id"],
                                        "useDocOrientationClassify": args.use_orientation, "useDocUnwarping": args.use_unwarping,
                                        "useChartRecognition": args.use_chart, "useSealRecognition": args.use_seal,
                                        "returnMarkdownImages": args.save_images, "returnPrunedResult": args.save_json}

@@ -3,6 +3,7 @@ import asyncio
 import base64
 import importlib.util
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -106,8 +107,15 @@ class GatewayTests(unittest.TestCase):
             class Pipeline:
                 def predict(self, *args, **kwargs): return iter(())
             with patch.object(gateway, "_worker_pipeline", Pipeline()):
-                with self.assertRaisesRegex(RuntimeError, "expected 1"):
-                    gateway._worker_predict({"file": str(path)})
+                with self.assertLogs('ocr.gateway', level='INFO') as captured:
+                    with self.assertRaisesRegex(RuntimeError, "expected 1"):
+                        gateway._worker_predict({"file": str(path), "logId": "missing-pages"})
+            events = [json.loads(record.getMessage()) for record in captured.records]
+            self.assertEqual([event['event'] for event in events], ['ocr_started', 'ocr_failed'])
+            self.assertEqual(events[-1]['logId'], 'missing-pages')
+            self.assertEqual(events[-1]['workerPid'], gateway.os.getpid())
+            self.assertEqual(events[-1]['errorType'], 'RuntimeError')
+            self.assertGreaterEqual(events[-1]['executionSec'], 0)
 
 
 @unittest.skipUnless(HAS_HTTP, "Install gateway HTTP dependencies")
