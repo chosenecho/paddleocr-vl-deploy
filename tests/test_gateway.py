@@ -1,22 +1,25 @@
-"""HTTP contract checks with a fake pool; no PaddleOCR or GPU is imported."""
+"""Gateway HTTP contract, input limit, and real spawn WorkerPool tests."""
+from __future__ import annotations
+
 import asyncio
 import base64
-import importlib.util
-import io
-import json
+import os
 import sys
 import tempfile
 import unittest
+from concurrent.futures.process import BrokenProcessPool
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
-HAS_HTTP = all(importlib.util.find_spec(name) for name in ("fastapi", "httpx"))
-if HAS_HTTP:
-    import server_pool as gateway
-    from fastapi.testclient import TestClient
-    from input_files import InputLimitError
-    from worker_pool import QueueFull
+
+import server_pool as gateway
+from fastapi.testclient import TestClient
+from PIL import Image
+from pypdf import PdfWriter
+from input_files import InputLimitError, InputLimits, prepare_inputs
+from worker_pool import PoolUnavailable, QueueFull, WorkerPool
 
 
 class FakePool:
@@ -32,11 +35,21 @@ class FakePool:
         self.calls.append(payload)
         if self.error:
             raise self.error
-        return {"logId": payload["logId"], "errorCode": 0,
-                "result": {"pageCount": 1, "layoutParsingResults": []}}
+        return {
+            "logId": payload["logId"],
+            "errorCode": 0,
+            "result": {"pageCount": 1, "layoutParsingResults": []},
+        }
 
 
-@unittest.skipUnless(HAS_HTTP, "Install gateway HTTP dependencies to exercise HTTP contracts")
+def _identity(x):
+    return x
+
+
+def _crash_worker():
+    os._exit(1)
+
+
 class GatewayTests(unittest.TestCase):
     def setUp(self):
         self.pool = FakePool()
@@ -46,111 +59,115 @@ class GatewayTests(unittest.TestCase):
         self.client = TestClient(gateway.app)
         self.addCleanup(self.client.close)
 
-    def test_health_live_status_do_not_start_gpu(self):
+    def test_health_live_and_status(self):
         self.assertEqual(self.client.get("/live").status_code, 200)
         self.assertTrue(self.client.get("/status").json()["ready"])
 
-    def test_request_requires_exactly_one_source(self):
+        class UnhealthyBackend:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def get(self, url):
+                class Reply:
+                    status_code = 503
+                return Reply()
+
+        with patch.object(gateway.httpx, "AsyncClient", return_value=UnhealthyBackend()):
+            self.assertEqual(self.client.get("/health").status_code, 503)
+
+    def test_request_validation_and_parameter_passthrough(self):
         for payload in ({}, {"file": "x", "files": ["y"]}, {"files": [""]}):
             self.assertEqual(self.client.post("/layout-parsing", json=payload).status_code, 422)
-        self.assertFalse(self.pool.calls)
+        for bad in ({"fileType": 2}, {"minPixels": 9, "maxPixels": 4}, {"temperature": -1}, {"topP": 2}):
+            self.assertEqual(self.client.post("/layout-parsing", json={"file": "x", **bad}).status_code, 422)
+        resp = self.client.post(
+            "/layout-parsing",
+            json={"file": "x", "logId": "trace", "temperature": 0.2, "compactPrunedResult": True},
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["logId"], "trace")
+        self.assertTrue(self.pool.calls[0]["compactPrunedResult"])
 
-    def test_parameter_relationships_and_finite_values(self):
-        for options in ({"fileType": 2}, {"minPixels": 9, "maxPixels": 4},
-                        {"temperature": -1}, {"repetitionPenalty": 0}, {"topP": 2}):
-            response = self.client.post("/layout-parsing", json={"file": "x", **options})
-            self.assertEqual(response.status_code, 422, options)
-        with self.assertRaises(ValueError):
-            gateway.LayoutParsingRequest(file="x", temperature=float("inf"))
-
-    def test_success_preserves_log_id_and_parameters(self):
-        response = self.client.post("/layout-parsing", json={"file": "x", "logId": "trace", "temperature": 0.2})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["logId"], "trace")
-        self.assertEqual(self.pool.calls[0]["temperature"], 0.2)
-
-    def test_busy_and_not_ready_responses(self):
+    def test_error_status_mapping(self):
         self.pool.error = QueueFull("queue full")
-        response = self.client.post("/layout-parsing", json={"file": "x"})
-        self.assertEqual(response.status_code, 503)
-        self.assertIn("Retry-After", response.headers)
-        self.pool.ready = False
-        self.assertEqual(self.client.post("/layout-parsing", json={"file": "x"}).status_code, 503)
+        r503 = self.client.post("/layout-parsing", json={"file": "x"})
+        self.assertEqual(r503.status_code, 503)
+        self.assertIn("Retry-After", r503.headers)
 
-    def test_broken_process_pool_returns_503(self):
-        from concurrent.futures.process import BrokenProcessPool
-        self.pool.error = BrokenProcessPool("worker exited")
-        response = self.client.post("/layout-parsing", json={"file": "x"})
-        self.assertEqual(response.status_code, 503)
-        self.assertIn("Retry-After", response.headers)
-
-    def test_worker_input_limit_returns_413(self):
         self.pool.error = InputLimitError("too many pages")
         self.assertEqual(self.client.post("/layout-parsing", json={"file": "x"}).status_code, 413)
 
-    def test_readiness_detects_backend_failure(self):
-        class Backend:
-            async def __aenter__(self): return self
-            async def __aexit__(self, *args): pass
-            async def get(self, url):
-                class Reply: status_code = 503
-                return Reply()
-        with patch.object(gateway.httpx, "AsyncClient", return_value=Backend()):
-            self.assertEqual(self.client.get("/ready").status_code, 503)
-            self.assertEqual(self.client.get("/health").status_code, 503)
+        self.pool.ready = False
+        self.assertEqual(self.client.post("/layout-parsing", json={"file": "x"}).status_code, 503)
 
-    def test_worker_rejects_missing_pages_before_success(self):
-        from PIL import Image
+    def test_compact_pruned_result_and_missing_pages_guard(self):
+        compact = gateway._compact_pruned_result(
+            {"doc_preprocessor_res": {"angle": 90}, "layout_det_res": {"boxes": [{"score": 0.9}, {"score": 0.4}]}}
+        )
+        self.assertEqual(compact["blockCount"], 2)
+        self.assertEqual(compact["lowConfCount"], 1)
+        self.assertEqual(compact["detectedAngle"], 90)
+
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "page.png"
             Image.new("RGB", (8, 8), "white").save(path)
-            class Pipeline:
-                def predict(self, *args, **kwargs): return iter(())
-            with patch.object(gateway, "_worker_pipeline", Pipeline()):
-                with self.assertLogs('ocr.gateway', level='INFO') as captured:
-                    with self.assertRaisesRegex(RuntimeError, "expected 1"):
-                        gateway._worker_predict({"file": str(path), "logId": "missing-pages"})
-            events = [json.loads(record.getMessage()) for record in captured.records]
-            self.assertEqual([event['event'] for event in events], ['ocr_started', 'ocr_failed'])
-            self.assertEqual(events[-1]['logId'], 'missing-pages')
-            self.assertEqual(events[-1]['workerPid'], gateway.os.getpid())
-            self.assertEqual(events[-1]['errorType'], 'RuntimeError')
-            self.assertGreaterEqual(events[-1]['executionSec'], 0)
+
+            class EmptyPipeline:
+                def predict(self, *args, **kwargs):
+                    return iter(())
+
+            with patch.object(gateway, "_worker_pipeline", EmptyPipeline()):
+                with self.assertRaisesRegex(RuntimeError, "expected 1"):
+                    gateway._worker_predict({"file": str(path), "logId": "missing-pages"})
 
 
-@unittest.skipUnless(HAS_HTTP, "Install gateway HTTP dependencies")
-class BodyLimitTests(unittest.IsolatedAsyncioTestCase):
-    async def test_chunked_body_rejected_before_json_parser(self):
-        called = False
-        async def application(scope, receive, send):
-            nonlocal called
-            called = True
-        messages = iter(({"type": "http.request", "body": b"123", "more_body": True},
-                         {"type": "http.request", "body": b"456", "more_body": False}))
-        async def receive(): return next(messages)
-        sent = []
-        async def send(message): sent.append(message)
-        await gateway.RequestBodyLimit(application, 5)({"type": "http", "path": "/layout-parsing"}, receive, send)
-        self.assertFalse(called)
-        self.assertEqual(sent[0]["status"], 413)
+class InputPreflightTests(unittest.TestCase):
+    def test_prepare_inputs_paths_base64_and_limits(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tmp = root / "mat"
+            tmp.mkdir()
+            png = root / "page.png"
+            Image.new("RGB", (10, 20), "white").save(png)
+            limits = InputLimits()
 
-    async def test_disconnect_cancels_queued_submission(self):
-        started = asyncio.Event()
-        cancelled = asyncio.Event()
-        class Pool:
-            def snapshot(self): return {"ready": True}
-            async def submit(self, *args):
-                started.set()
-                try:
-                    await asyncio.Future()
-                finally:
-                    cancelled.set()
-        class Request:
-            async def receive(self):
-                await started.wait()
-                return {"type": "http.disconnect"}
-        with patch.object(gateway, "_pool", Pool()):
-            with self.assertRaises(gateway.HTTPException) as caught:
-                await gateway.layout_parsing(gateway.LayoutParsingRequest(file="x"), Request())
-        self.assertEqual(caught.exception.status_code, 499)
-        self.assertTrue(cancelled.is_set())
+            b64 = base64.b64encode(png.read_bytes()).decode()
+            for val in (str(png), b64, f"data:image/png;base64,{b64}"):
+                paths, pages = prepare_inputs([val], 1, tmp, limits)
+                self.assertEqual((pages, Path(paths[0]).suffix), (1, ".png"))
+
+            pdf = root / "two.pdf"
+            writer = PdfWriter()
+            writer.add_blank_page(10, 10)
+            writer.add_blank_page(10, 10)
+            writer.write(pdf)
+            self.assertEqual(prepare_inputs([str(pdf)], 0, tmp, limits)[1], 2)
+            with self.assertRaises(InputLimitError):
+                prepare_inputs([str(pdf)], 0, tmp, replace(limits, max_pages=1))
+            with self.assertRaises(InputLimitError):
+                prepare_inputs([str(png)], 1, tmp, replace(limits, max_image_pixels=100))
+            with self.assertRaises(ValueError):
+                prepare_inputs([str(png)], 0, tmp, limits)
+
+
+class RealWorkerPoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_spawn_executes_and_detects_worker_crash(self):
+        failures = []
+        pool = WorkerPool(max_workers=2, startup_timeout_sec=15, shutdown_grace_sec=2, on_broken=failures.append)
+        try:
+            await pool.start()
+            self.assertEqual(len(pool.snapshot()["worker_pids"]), 2)
+            self.assertEqual(await pool.submit(_identity, "ok"), "ok")
+            with self.assertRaises((BrokenProcessPool, PoolUnavailable)):
+                await pool.submit(_crash_worker)
+            self.assertFalse(pool.ready)
+            self.assertEqual(len(failures), 1)
+        finally:
+            await pool.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

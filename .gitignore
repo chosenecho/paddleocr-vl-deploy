@@ -5,6 +5,7 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+pip-*/
 
 # Local architecture review artifacts
 .archify/

@@ -85,12 +85,42 @@ def _get_page_image(res: Any) -> Any:
     return None
 
 
+def _compact_pruned_result(pruned: Any) -> Any:
+    if not isinstance(pruned, dict):
+        return pruned
+    scores: list[float] = []
+    block_count: int | None = None
+    layout_det = pruned.get("layout_det_res")
+    if isinstance(layout_det, dict) and isinstance(layout_det.get("boxes"), list):
+        boxes = layout_det["boxes"]
+        block_count = len(boxes)
+        for box in boxes:
+            if isinstance(box, dict) and isinstance(box.get("score"), (int, float)):
+                scores.append(float(box["score"]))
+    elif isinstance(pruned.get("parsing_res_list"), list):
+        plist = pruned["parsing_res_list"]
+        block_count = len(plist)
+        for item in plist:
+            if isinstance(item, dict) and isinstance(item.get("score"), (int, float)):
+                scores.append(float(item["score"]))
+    preproc = pruned.get("doc_preprocessor_res")
+    angle = preproc.get("angle") if isinstance(preproc, dict) else pruned.get("angle")
+    return {
+        "blockCount": block_count if block_count is not None else len(scores),
+        "avgLayoutScore": round(sum(scores) / len(scores), 4) if scores else None,
+        "minLayoutScore": round(min(scores), 4) if scores else None,
+        "lowConfCount": sum(1 for s in scores if s < 0.6),
+        "detectedAngle": int(angle) if isinstance(angle, (int, float)) else None,
+    }
+
+
 def _extract_page_raw(
     res: Any,
     return_md_images: bool,
     return_pruned: bool,
     prettify_markdown: bool,
     show_formula_number: bool,
+    compact_pruned: bool = False,
 ) -> Tuple[str, Optional[Dict[str, str]], Any]:
     md_text = ""
     md_images: Optional[Dict[str, str]] = None
@@ -125,6 +155,8 @@ def _extract_page_raw(
         json_obj = getattr(res, "json", None)
         if isinstance(json_obj, dict):
             pruned = json_obj.get("res", json_obj)
+            if compact_pruned:
+                pruned = _compact_pruned_result(pruned)
 
     return md_text, md_images, pruned
 
@@ -163,6 +195,7 @@ def _predict_single_page_retry(
     return_pruned: bool,
     prettify_markdown: bool,
     show_formula_number: bool,
+    compact_pruned: bool = False,
 ) -> Optional[Tuple[str, Optional[Dict[str, str]], Any]]:
     retry_kwargs = dict(base_kwargs)
     retry_kwargs.update(overrides)
@@ -175,6 +208,7 @@ def _predict_single_page_retry(
         return_pruned=return_pruned,
         prettify_markdown=prettify_markdown,
         show_formula_number=show_formula_number,
+        compact_pruned=compact_pruned,
     )
 
 
@@ -183,19 +217,9 @@ def _request_option(req, key, default):
 
 
 def _worker_predict(req_dict: Dict[str, Any]) -> Dict[str, Any]:
-    # Preserve the callable and response contract, including direct worker calls.
     req_dict = dict(req_dict)
     req_dict["logId"] = req_dict.get("logId") or uuid.uuid4().hex
-    started = time.perf_counter()
-    context = {"logId": req_dict["logId"], "workerPid": os.getpid()}
-    logger.info(json.dumps({"event": "ocr_started", **context}))
-    try:
-        return _worker_predict_impl(req_dict)
-    except Exception as exc:
-        logger.exception(json.dumps({"event": "ocr_failed", **context,
-                                     "executionSec": round(time.perf_counter() - started, 3),
-                                     "errorType": type(exc).__name__}))
-        raise
+    return _worker_predict_impl(req_dict)
 
 
 def _worker_predict_impl(req_dict: Dict[str, Any]) -> Dict[str, Any]:
@@ -203,6 +227,7 @@ def _worker_predict_impl(req_dict: Dict[str, Any]) -> Dict[str, Any]:
     log_id = req_dict["logId"]
     return_md_images = bool(req_dict.get("returnMarkdownImages", False))
     return_pruned = bool(req_dict.get("returnPrunedResult", True))
+    compact_pruned = bool(req_dict.get("compactPrunedResult", False))
     pretty = _request_option(req_dict, "prettifyMarkdown", True)
     formula = bool(req_dict.get("showFormulaNumber", False))
     options = QualityOptions(
@@ -228,23 +253,24 @@ def _worker_predict_impl(req_dict: Dict[str, Any]) -> Dict[str, Any]:
         for index, result in enumerate(_worker_pipeline.predict(inputs, **predict_kwargs)):
             if index >= expected:
                 raise RuntimeError("Pipeline returned more pages than expected")
-            initial = _extract_page_raw(result, return_md_images, return_pruned, pretty, formula)
+            initial = _extract_page_raw(
+                result, return_md_images, return_pruned, pretty, formula, compact_pruned=compact_pruned
+            )
             page_image = _get_page_image(result)
 
             def retry(overrides):
-                return _predict_single_page_retry(page_image, predict_kwargs, overrides,
-                                                  return_md_images, return_pruned, pretty, formula)
+                return _predict_single_page_retry(
+                    page_image, predict_kwargs, overrides,
+                    return_md_images, return_pruned, pretty, formula, compact_pruned=compact_pruned,
+                )
 
             page = process_page_quality(initial, retry if page_image is not None else None,
-                                        page_image=page_image, predict_kwargs=predict_kwargs, options=options,
-                                        log_context={"logId": log_id, "workerPid": os.getpid(), "pageIndex": index})
+                                        page_image=page_image, predict_kwargs=predict_kwargs, options=options)
             page["pageIndex"] = index
             pages.append(page)
         if len(pages) != expected:
             raise RuntimeError(f"Pipeline returned {len(pages)} page records; expected {expected}")
     elapsed = round(time.perf_counter() - t0, 3)
-    logger.info(json.dumps({"event": "ocr_complete", "logId": log_id, "workerPid": os.getpid(),
-                            "executionSec": elapsed, "pages": len(pages)}, ensure_ascii=False))
     return {"logId": log_id, "errorCode": 0, "errorMsg": "Success", "result": {
         "layoutParsingResults": pages, "pageCount": len(pages), "elapsedSec": elapsed,
         "workerPid": os.getpid()}}
@@ -279,47 +305,7 @@ async def lifespan(app: FastAPI):
         _pool = None
 
 
-class RequestBodyLimit:
-    """Bound streamed HTTP bytes before JSON parsing, including chunked requests."""
-    def __init__(self, app, max_bytes):
-        self.app = app
-        self.max_bytes = max_bytes
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope.get("path") != "/layout-parsing":
-            return await self.app(scope, receive, send)
-        chunks, size = [], 0
-        while True:
-            message = await receive()
-            if message["type"] == "http.disconnect":
-                return
-            if message["type"] != "http.request":
-                continue
-            size += len(message.get("body", b""))
-            if size > self.max_bytes:
-                body = b'{"detail":"Request body exceeds OCR_MAX_REQUEST_BYTES"}'
-                await send({"type": "http.response.start", "status": 413,
-                            "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
-                await send({"type": "http.response.body", "body": body})
-                return
-            chunks.append(message.get("body", b""))
-            if not message.get("more_body", False):
-                break
-        body = b"".join(chunks)
-        chunks.clear()
-        delivered = False
-
-        async def replay():
-            nonlocal delivered
-            if not delivered:
-                delivered = True
-                return {"type": "http.request", "body": body, "more_body": False}
-            return await receive()
-        await self.app(scope, replay, send)
-
-
-app = FastAPI(title="PaddleOCR-VL bounded FastDeploy pool gateway", lifespan=lifespan)
-app.add_middleware(RequestBodyLimit, max_bytes=INPUT_LIMITS.max_bytes)
+app = FastAPI(title="PaddleOCR-VL FastDeploy pool gateway", lifespan=lifespan)
 
 
 class LayoutParsingRequest(BaseModel):
@@ -353,6 +339,7 @@ class LayoutParsingRequest(BaseModel):
     showFormulaNumber: Optional[bool] = False
     returnMarkdownImages: Optional[bool] = False
     returnPrunedResult: Optional[bool] = True
+    compactPrunedResult: Optional[bool] = False
     logId: Optional[str] = None
 
     # Quality guardrail overrides (defaults enabled via server env)
@@ -449,34 +436,17 @@ async def health():
                          "retry_budget_per_page": RETRY_BUDGET}}
 
 
-async def _wait_disconnect(request):
-    while True:
-        message = await request.receive()
-        if message["type"] == "http.disconnect":
-            return
-
-
 @app.post("/layout-parsing")
 async def layout_parsing(req: LayoutParsingRequest, request: Request):
     if _pool is None or not _pool.snapshot().get("ready"):
         raise HTTPException(503, detail="GPU worker pool not ready", headers={"Retry-After": "3"})
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > INPUT_LIMITS.max_bytes:
+        raise HTTPException(413, detail="Request body exceeds OCR_MAX_REQUEST_BYTES")
     payload = req.model_dump()
     payload["logId"] = req.logId or uuid.uuid4().hex
-    job = asyncio.create_task(_pool.submit(_worker_predict, payload))
-    disconnect = asyncio.create_task(_wait_disconnect(request))
-    started = time.perf_counter()
     try:
-        done, _ = await asyncio.wait((job, disconnect), return_when=asyncio.FIRST_COMPLETED)
-        if job not in done:
-            job.cancel()
-            await asyncio.gather(job, return_exceptions=True)
-            raise HTTPException(499, detail="Caller disconnected; already running work retains its slot")
-        result = await job
-        logger.info(json.dumps({"event": "request_complete", "logId": payload["logId"],
-                                "workerPid": result.get("result", {}).get("workerPid"),
-                                "executionSec": result.get("result", {}).get("elapsedSec"),
-                                "totalSec": round(time.perf_counter() - started, 3)}))
-        return result
+        return await _pool.submit(_worker_predict, payload)
     except (QueueFull, QueueTimeout, PoolUnavailable, BrokenProcessPool) as exc:
         raise HTTPException(503, detail=str(exc), headers={"Retry-After": "3"}) from exc
     except InputLimitError as exc:
@@ -488,8 +458,3 @@ async def layout_parsing(req: LayoutParsingRequest, request: Request):
     except Exception as exc:
         logger.exception("OCR failed logId=%s", payload["logId"])
         raise HTTPException(500, detail=f"OCR execution failed; logId={payload['logId']}") from exc
-    finally:
-        disconnect.cancel()
-        if not job.done():
-            job.cancel()
-        await asyncio.gather(disconnect, job, return_exceptions=True)

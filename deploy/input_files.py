@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import base64
 import binascii
-import time
-import urllib.error
-import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
+
+import httpx
 
 
 class InputLimitError(ValueError):
@@ -32,36 +31,23 @@ class InputLimits:
 
 
 def _download(url: str, destination: Path, remaining: int, timeout: float) -> None:
-    started = time.monotonic()
-    request = urllib.request.Request(url, headers={"User-Agent": "paddleocr-vl-deploy/2"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with httpx.stream("GET", url, timeout=timeout, follow_redirects=True,
+                          headers={"User-Agent": "paddleocr-vl-deploy/2"}) as response:
+            response.raise_for_status()
             length = response.headers.get("Content-Length")
             if length is not None and int(length) > remaining:
                 raise InputLimitError("Downloaded input exceeds byte limit")
-            # urllib's read(n) can wait for n bytes while a peer trickles data
-            # forever. CPython HTTPResponse.read1 does one buffered socket read;
-            # reset that socket to the remaining deadline before each operation.
-            sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
-            if sock is None or not hasattr(response, "read1"):
-                raise ValueError("URL transport does not support bounded streaming")
             written = 0
             with destination.open("wb") as output:
-                while True:
-                    remaining_time = timeout - (time.monotonic() - started)
-                    if remaining_time <= 0:
-                        raise ValueError("Input download exceeded time limit")
-                    if response.isclosed():
-                        break
-                    sock.settimeout(remaining_time)
-                    chunk = response.read1(min(64 * 1024, remaining - written + 1))
-                    if not chunk:
-                        break
+                for chunk in response.iter_bytes(64 * 1024):
                     written += len(chunk)
                     if written > remaining:
                         raise InputLimitError("Downloaded input exceeds byte limit")
                     output.write(chunk)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except InputLimitError:
+        raise
+    except httpx.HTTPError as exc:
         raise ValueError(f"Input download failed: {type(exc).__name__}") from exc
 
 

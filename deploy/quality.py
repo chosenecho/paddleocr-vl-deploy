@@ -276,15 +276,6 @@ def process_page_quality(
         flags.append("CODE_BLOCK_AUTO_CLOSED")
     for attempt in attempts:
         attempt["selected"] = attempt["attempt"] == selected_attempt
-    context = {key: value for key, value in (log_context or {}).items()
-               if key in ('logId', 'workerPid', 'pageIndex')}
-    for attempt in attempts:
-        logger.info(json.dumps({**context, **attempt, 'event': 'quality_retry'}))
-    if attempts:
-        logger.info(json.dumps({**context, 'event': 'quality_selection',
-                                'selectedAttempt': selected_attempt,
-                                'selectionReason': selection_reason,
-                                'original': original, 'final': final, 'qualityFlags': flags}))
     retry_info = None
     if attempts:
         retry_info = {
