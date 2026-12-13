@@ -1,10 +1,12 @@
 # API 参考文档
 
+网关仅支持 PaddleOCR-VL 1.8。客户端检查 `GET /health`、`GET /ready` 及成功响应 `result` 中的 `modelIdentity`，拒绝身份缺失、混合节点或扫描中途身份变化。网关就绪检查会核对 vLLM 公布的模型名。
+
 网关由 [`deploy/server_pool.py`](../deploy/server_pool.py) 提供，默认监听 `0.0.0.0:8080`。
 
 ## 1. 健康检查
 
-- `GET /health`（别名 `/ready`）：检查 FastDeploy `/health` 与本地 `WorkerPool` 是否均就绪，未就绪返回 `HTTP 503`。
+- `GET /health`（别名 `/ready`）：检查 vLLM `/health`、`/v1/models` 与本地 `WorkerPool` 是否均就绪，未就绪返回 `HTTP 503`。
 - `GET /live`：返回主进程存活状态。
 - `GET /status`：返回池状态（`ready`、`queued`、`running`、`worker_pids`）。
 
@@ -30,7 +32,7 @@
 | `logId` | `string \| null` | 自动 UUID | 请求追踪 ID |
 | `useDocOrientationClassify` / `useDocUnwarping` / `useLayoutDetection` / `useChartRecognition` / `useSealRecognition` / `useOcrForImageBlock` | `bool` | — | 版面与预处理开关 |
 | `layoutThreshold` / `layoutNms` / `layoutUnclipRatio` / `layoutMergeBboxesMode` / `layoutShapeMode` / `promptLabel` / `formatBlockContent` / `mergeLayoutBlocks` / `markdownIgnoreLabels` | 见 PaddleX | — | 版面检测透传参数 |
-| `repetitionPenalty` / `temperature` / `topP` / `maxNewTokens` / `minPixels` / `maxPixels` / `vlmExtraArgs` | 见 FastDeploy | — | VLM 采样与视觉分辨率参数 |
+| `repetitionPenalty` / `temperature` / `topP` / `maxNewTokens` / `minPixels` / `maxPixels` / `vlmExtraArgs` | 见 vLLM | — | VLM 采样与视觉分辨率参数 |
 | `autoRetryRepetition` / `autoDetectLowText` / `autoRetryLowText` / `lowTextThreshold` / `autoCloseCodeBlocks` | `bool` / `int` | 见服务端配置 | 单页质量护栏覆盖参数 |
 
 ### 响应格式与质量标记
@@ -51,6 +53,7 @@
         "retryInfo": null
       }
     ],
+    "modelIdentity": {"pipeline":"v1.8","model":"PaddleOCR-VL-1.8-0.9B","backend":"vllm-server","policy":"ce9f3485b384d415"},
     "pageCount": 1,
     "elapsedSec": 1.85,
     "workerPid": 2201

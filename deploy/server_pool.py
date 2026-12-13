@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import hashlib
 import json
 import logging
 import os
@@ -15,12 +16,13 @@ import uuid
 import warnings
 from contextlib import asynccontextmanager
 from concurrent.futures.process import BrokenProcessPool
+from multiprocessing.util import Finalize
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from input_files import InputLimitError, InputLimits, prepare_inputs
 from quality import QualityOptions, process_page_quality
@@ -28,11 +30,11 @@ from worker_pool import WorkerPool, QueueFull, QueueTimeout, PoolUnavailable
 
 logger = logging.getLogger("ocr.gateway")
 VLM_SERVER_URL = os.environ.get("VLM_SERVER_URL", "http://127.0.0.1:8118/v1")
-VLM_BACKEND = os.environ.get("VLM_BACKEND", "fastdeploy-server")
-VLM_MODEL_NAME = os.environ.get("VLM_MODEL_NAME", "")
-VL_REC_MAX_CONCURRENCY = int(os.environ.get("VL_REC_MAX_CONCURRENCY", "64"))
-OCR_WORKERS = int(os.environ.get("OCR_WORKERS", "6"))
-PIPELINE_VERSION = os.environ.get("PIPELINE_VERSION", "v1.6")
+PIPELINE_VERSION = "v1.8"
+VLM_BACKEND = "vllm-server"
+VLM_MODEL_NAME = "PaddleOCR-VL-1.8-0.9B"
+VL_REC_MAX_CONCURRENCY = int(os.environ.get("VL_REC_MAX_CONCURRENCY", "16"))
+OCR_WORKERS = int(os.environ.get("OCR_WORKERS", "1"))
 USE_DOC_ORIENTATION = os.environ.get("USE_DOC_ORIENTATION", "false").lower() == "true"
 USE_DOC_UNWARPING = os.environ.get("USE_DOC_UNWARPING", "false").lower() == "true"
 USE_CHART_RECOGNITION = os.environ.get("USE_CHART_RECOGNITION", "false").lower() == "true"
@@ -54,14 +56,28 @@ _worker_pipeline = None
 _pool: Optional[WorkerPool] = None
 
 
+def _model_identity():
+    # Version the effective recognition policy, excluding throughput settings.
+    policy = [USE_DOC_ORIENTATION, USE_DOC_UNWARPING, USE_CHART_RECOGNITION,
+              USE_SEAL_RECOGNITION, AUTO_CLOSE_CODE_BLOCKS, AUTO_DETECT_LOW_TEXT,
+              AUTO_RETRY_LOW_TEXT, LOW_TEXT_THRESHOLD, AUTO_RETRY_REPETITION, RETRY_BUDGET]
+    return {
+        "pipeline": PIPELINE_VERSION,
+        "model": VLM_MODEL_NAME,
+        "backend": VLM_BACKEND,
+        "policy": hashlib.sha256(json.dumps(policy).encode()).hexdigest()[:16],
+    }
+
+
 def _worker_init(config: Dict[str, Any]):
     global _worker_pipeline
     logging.basicConfig(level=logging.INFO)
     warnings.filterwarnings("ignore")
     from paddleocr import PaddleOCRVL
     kwargs = {
-        "pipeline_version": config["pipeline_version"],
-        "vl_rec_backend": config["vlm_backend"],
+        "pipeline_version": PIPELINE_VERSION,
+        "vl_rec_backend": VLM_BACKEND,
+        "vl_rec_api_model_name": VLM_MODEL_NAME,
         "vl_rec_server_url": config["vlm_server_url"],
         "vl_rec_max_concurrency": config["vl_rec_max_concurrency"],
         "use_queues": True,
@@ -70,9 +86,11 @@ def _worker_init(config: Dict[str, Any]):
         "use_chart_recognition": config["use_chart_recognition"],
         "use_seal_recognition": config["use_seal_recognition"],
     }
-    if config.get("vlm_model_name"):
-        kwargs["vl_rec_api_model_name"] = config["vlm_model_name"]
     _worker_pipeline = PaddleOCRVL(**kwargs)
+    # Spawn workers exit via multiprocessing, which runs its own finalizers.
+    close = getattr(_worker_pipeline, "close", None)
+    if callable(close):
+        Finalize(None, close, exitpriority=10)
 
 
 def _get_page_image(res: Any) -> Any:
@@ -88,25 +106,16 @@ def _get_page_image(res: Any) -> Any:
 def _compact_pruned_result(pruned: Any) -> Any:
     if not isinstance(pruned, dict):
         return pruned
-    scores: list[float] = []
-    block_count: int | None = None
-    layout_det = pruned.get("layout_det_res")
-    if isinstance(layout_det, dict) and isinstance(layout_det.get("boxes"), list):
-        boxes = layout_det["boxes"]
-        block_count = len(boxes)
-        for box in boxes:
-            if isinstance(box, dict) and isinstance(box.get("score"), (int, float)):
-                scores.append(float(box["score"]))
-    elif isinstance(pruned.get("parsing_res_list"), list):
-        plist = pruned["parsing_res_list"]
-        block_count = len(plist)
-        for item in plist:
-            if isinstance(item, dict) and isinstance(item.get("score"), (int, float)):
-                scores.append(float(item["score"]))
+    layout = pruned.get("layout_det_res")
+    boxes = layout.get("boxes") if isinstance(layout, dict) else None
+    if not isinstance(boxes, list):
+        boxes = pruned.get("parsing_res_list") or []
+    scores = [float(box["score"]) for box in boxes
+              if isinstance(box, dict) and isinstance(box.get("score"), (int, float))]
     preproc = pruned.get("doc_preprocessor_res")
     angle = preproc.get("angle") if isinstance(preproc, dict) else pruned.get("angle")
     return {
-        "blockCount": block_count if block_count is not None else len(scores),
+        "blockCount": len(boxes),
         "avgLayoutScore": round(sum(scores) / len(scores), 4) if scores else None,
         "minLayoutScore": round(min(scores), 4) if scores else None,
         "lowConfCount": sum(1 for s in scores if s < 0.6),
@@ -200,7 +209,7 @@ def _predict_single_page_retry(
     retry_kwargs = dict(base_kwargs)
     retry_kwargs.update(overrides)
     retry_outputs = list(_worker_pipeline.predict(page_img, **retry_kwargs))
-    if not retry_outputs:
+    if len(retry_outputs) != 1:
         return None
     return _extract_page_raw(
         retry_outputs[0],
@@ -219,7 +228,13 @@ def _request_option(req, key, default):
 def _worker_predict(req_dict: Dict[str, Any]) -> Dict[str, Any]:
     req_dict = dict(req_dict)
     req_dict["logId"] = req_dict.get("logId") or uuid.uuid4().hex
-    return _worker_predict_impl(req_dict)
+    context = {"logId": req_dict["logId"], "workerPid": os.getpid()}
+    logger.info(json.dumps({"event": "ocr_started", **context}))
+    try:
+        return _worker_predict_impl(req_dict)
+    except Exception as exc:
+        logger.error(json.dumps({"event": "ocr_failed", **context, "errorType": type(exc).__name__}))
+        raise
 
 
 def _worker_predict_impl(req_dict: Dict[str, Any]) -> Dict[str, Any]:
@@ -265,7 +280,8 @@ def _worker_predict_impl(req_dict: Dict[str, Any]) -> Dict[str, Any]:
                 )
 
             page = process_page_quality(initial, retry if page_image is not None else None,
-                                        page_image=page_image, predict_kwargs=predict_kwargs, options=options)
+                                        page_image=page_image, predict_kwargs=predict_kwargs, options=options,
+                                        log_context={"logId": log_id, "pageIndex": index, "workerPid": os.getpid()})
             page["pageIndex"] = index
             pages.append(page)
         if len(pages) != expected:
@@ -273,7 +289,7 @@ def _worker_predict_impl(req_dict: Dict[str, Any]) -> Dict[str, Any]:
     elapsed = round(time.perf_counter() - t0, 3)
     return {"logId": log_id, "errorCode": 0, "errorMsg": "Success", "result": {
         "layoutParsingResults": pages, "pageCount": len(pages), "elapsedSec": elapsed,
-        "workerPid": os.getpid()}}
+        "workerPid": os.getpid(), "modelIdentity": _model_identity()}}
 
 
 def _pool_broken(reason):
@@ -285,8 +301,7 @@ def _pool_broken(reason):
 async def lifespan(app: FastAPI):
     global _pool
     cfg = {
-        "pipeline_version": PIPELINE_VERSION, "vlm_backend": VLM_BACKEND,
-        "vlm_server_url": VLM_SERVER_URL, "vlm_model_name": VLM_MODEL_NAME,
+        "vlm_server_url": VLM_SERVER_URL,
         "vl_rec_max_concurrency": VL_REC_MAX_CONCURRENCY,
         "use_doc_orientation": USE_DOC_ORIENTATION, "use_doc_unwarping": USE_DOC_UNWARPING,
         "use_chart_recognition": USE_CHART_RECOGNITION, "use_seal_recognition": USE_SEAL_RECOGNITION,
@@ -305,7 +320,7 @@ async def lifespan(app: FastAPI):
         _pool = None
 
 
-app = FastAPI(title="PaddleOCR-VL FastDeploy pool gateway", lifespan=lifespan)
+app = FastAPI(title="PaddleOCR-VL pool gateway", lifespan=lifespan)
 
 
 class LayoutParsingRequest(BaseModel):
@@ -326,9 +341,9 @@ class LayoutParsingRequest(BaseModel):
     layoutShapeMode: Optional[str] = None
     promptLabel: Optional[str] = None
     formatBlockContent: Optional[bool] = None
-    repetitionPenalty: Optional[float] = Field(None, description="VLM repetition_penalty (> 0), e.g. 1.15")
-    temperature: Optional[float] = Field(None, description="VLM sampling temperature (>= 0), e.g. 0.1")
-    topP: Optional[float] = Field(None, description="VLM top_p in [0, 1], e.g. 0.9")
+    repetitionPenalty: Optional[float] = Field(None, gt=0, description="VLM repetition_penalty (> 0), e.g. 1.15")
+    temperature: Optional[float] = Field(None, ge=0, description="VLM sampling temperature (>= 0), e.g. 0.1")
+    topP: Optional[float] = Field(None, ge=0, le=1, description="VLM top_p in [0, 1], e.g. 0.9")
     minPixels: Optional[int] = Field(None, gt=0)
     maxPixels: Optional[int] = Field(None, gt=0)
     maxNewTokens: Optional[int] = Field(None, gt=0)
@@ -360,28 +375,6 @@ class LayoutParsingRequest(BaseModel):
         description="Auto-retry on repetition hallucination with escalating repetitionPenalty/temperature "
         "(default: true when repetitionPenalty is omitted)",
     )
-
-    @field_validator("repetitionPenalty")
-    @classmethod
-    def _check_rp(cls, v):
-        if v is not None and v <= 0:
-            raise ValueError(f"`repetitionPenalty` must be > 0; got {v}")
-        return v
-
-    @field_validator("temperature")
-    @classmethod
-    def _check_temp(cls, v):
-        if v is not None and v < 0:
-            raise ValueError(f"`temperature` must be >= 0; got {v}")
-        return v
-
-    @field_validator("topP")
-    @classmethod
-    def _check_top_p(cls, v):
-        if v is not None and not (0.0 <= v <= 1.0):
-            raise ValueError(f"`topP` must be in [0, 1]; got {v}")
-        return v
-
 
     @model_validator(mode="after")
     def _check_inputs(self):
@@ -416,8 +409,15 @@ async def health():
     try:
         async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
             response = await client.get(f"{root}/health")
-            vlm_ok = response.status_code == 200
-    except httpx.HTTPError:
+            if response.status_code == 200:
+                models = await client.get(f"{root}/v1/models")
+                if models.status_code == 200:
+                    payload = models.json()
+                    items = payload.get("data") if isinstance(payload, dict) else None
+                    vlm_ok = isinstance(items, list) and any(
+                        isinstance(item, dict) and item.get("id") == VLM_MODEL_NAME for item in items
+                    )
+    except (httpx.HTTPError, ValueError):
         pass
     state = await status()
     if not vlm_ok or not state.get("ready"):
@@ -425,7 +425,7 @@ async def health():
                                          "workers_ready": state.get("ready", False)})
     return {"status": "ok", "pipeline_version": PIPELINE_VERSION, "vlm_backend": VLM_BACKEND,
             "vlm_ok": vlm_ok, "gpu_workers": OCR_WORKERS, "master_pid": os.getpid(),
-            "pool": state,
+            "pool": state, "modelIdentity": _model_identity(),
             "features": {"sampling_params_exposed": ["repetitionPenalty", "temperature", "topP",
                          "maxNewTokens", "minPixels", "maxPixels", "vlmExtraArgs"],
                          "auto_retry_repetition": AUTO_RETRY_REPETITION,
@@ -443,7 +443,7 @@ async def layout_parsing(req: LayoutParsingRequest, request: Request):
     content_length = request.headers.get("content-length")
     if content_length and content_length.isdigit() and int(content_length) > INPUT_LIMITS.max_bytes:
         raise HTTPException(413, detail="Request body exceeds OCR_MAX_REQUEST_BYTES")
-    payload = req.model_dump()
+    payload = req.model_dump(exclude_none=True)
     payload["logId"] = req.logId or uuid.uuid4().hex
     try:
         return await _pool.submit(_worker_predict, payload)

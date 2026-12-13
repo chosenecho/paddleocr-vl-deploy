@@ -43,6 +43,8 @@ async def call_payload(session, url, payload, expected_pages):
     pages = result["layoutParsingResults"]
     if len(pages) != expected_pages or result.get("pageCount") != len(pages):
         raise ValueError(f"Incomplete response: expected {expected_pages}, received {len(pages)}")
+    if any(p.get("pageIndex", i) != i for i, p in enumerate(pages)):
+        raise ValueError("Out-of-order page index")
     attempts = sum(len((page.get("retryInfo") or {}).get("attempts", [])) for page in pages)
     flagged = sum(bool(page.get("qualityFlags")) for page in pages)
     return time.perf_counter() - started, len(pages), attempts, flagged, result.get("workerPid")
@@ -72,6 +74,7 @@ async def run_stage(session, url, payloads, concurrency):
             "failed_requests": len(errors), "failure_rate": len(errors) / max(len(payloads), 1),
             "elapsed_sec": elapsed, "pages_per_sec": totals["actual_pages"] / max(elapsed, 0.001),
             "p50_sec": percentile(latencies, .5), "p95_sec": percentile(latencies, .95),
+            "p99_sec": percentile(latencies, .99),
             "worker_pids": sorted(pid for pid in workers if pid is not None), "errors": errors}
 
 

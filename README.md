@@ -1,46 +1,31 @@
-# PaddleOCR-VL GPU 推理网关
+# PaddleOCR-VL 1.8 GPU 推理网关
 
-面向 Linux / AutoDL GPU 节点的无状态 OCR HTTP 推理服务：多个版面分析 GPU Worker 进程通过 `WorkerPool` 共享本地 FastDeploy VLM 推理后端，暴露 `/health` 与 `/layout-parsing`。
+面向 Linux x86-64 NVIDIA GPU 服务器。模型固定为 PaddleOCR-VL-1.8-0.9B，版面检测使用 PP-DocLayoutV4。网关镜像提供 HTTP 接口、并发调度、批量处理和单页质量重试，配套的官方 vLLM 推理容器负责模型生成。Windows、macOS 和 Linux 客户端都可通过 HTTP 使用。
 
-```text
-客户端 (如 paddleocr-vl-scan)
-  │  POST /layout-parsing  (PDF / 图片 / Base64 / URL / 本地路径)
-  ▼
-FastAPI Gateway (deploy/server_pool.py)
-  ├─▶ WorkerPool (spawn 多进程, 单页质量护栏 deploy/quality.py)
-  └─▶ FastDeploy VLM Server (:8118, PaddleOCR-VL-1.6-0.9B)
-```
+## 启动
 
-> 批量 PDF 扫描、预检与断点续传由配套客户端 [paddleocr-vl-scan](https://github.com/chosenecho/paddleocr-vl-scan) 负责，本仓库专注服务端部署与推理压测。
-
-## 快速开始（AutoDL / Linux GPU）
+在具备 NVIDIA 容器运行环境和 Docker Compose 2.30+ 的服务器上，取得 `deploy/compose.yml` 和 `deploy/vllm_config.yml`，放在同一目录。以下命令从仓库根目录运行。
 
 ```bash
-# 1. 创建双环境并安装 PaddlePaddle-GPU + FastDeploy + Gateway 依赖（内置国内镜像）
-bash deploy/01_install.sh
-
-# 2. 启动 FastDeploy 后端与 Gateway（默认监听 :8080，不依赖 systemd）
-bash deploy/start_services.sh
-
-# 3. 健康检查与单图测试
-curl -f http://127.0.0.1:8080/health
-curl -X POST http://127.0.0.1:8080/layout-parsing \
-  -H 'Content-Type: application/json' \
-  -d '{"file":"/data/sample.png","returnPrunedResult":false}'
-
-# 停止全部服务
-bash deploy/stop_services.sh
+docker compose -f deploy/compose.yml pull
+docker compose -f deploy/compose.yml up -d --wait
+curl -fsS http://127.0.0.1:8080/ready
 ```
 
-本地配合 `paddleocr-vl-scan` 使用时，通过 SSH 转发网关端口即可：
+首次启动需要联网下载权重。普通停服保留缓存。
 
 ```bash
-ssh -N -L 18080:127.0.0.1:8080 root@<autodl-host> -p <ssh-port>
+docker compose -f deploy/compose.yml down
 ```
 
-## 文档
+网关镜像为 `ghcr.io/chosenecho/paddleocr-vl-deploy:1.8`，同步提供 `latest`。单独运行网关需要可用的配套推理服务。完整启动请使用 Compose。默认仅监听宿主机回环地址，远程使用请转发端口。
 
-- [部署与显存调优](docs/DEPLOYMENT.md)：环境变量、48GB / 24GB 显存配比、依赖锁定原因与压测脚本。
-- [API 参考](docs/API.md)：`/health`、`/layout-parsing` 请求参数（含 `compactPrunedResult`）、质量标记与示例。
+```bash
+ssh -N -L 18080:127.0.0.1:8080 user@gpu-host
+```
 
-[MIT License](LICENSE)
+- [部署与调优](docs/DEPLOYMENT.md)包含持久卷、输入目录、源代码构建和排错方法。
+- [HTTP API](docs/API.md)包含 Base64 调用、响应结构、限制和质量标记。
+- [扫描客户端](https://github.com/chosenecho/paddleocr-vl-scan)在本地负责预检、PDF 渲染、断点续扫、Markdown 合并和导出。
+
+[MIT License](LICENSE) 适用于本项目代码。基础镜像、模型和依赖遵循各自许可。
