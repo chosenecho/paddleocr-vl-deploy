@@ -258,7 +258,7 @@ def process_page_quality(
     closed = False
     if opts.auto_close_code_blocks:
         text, closed = close_unclosed_code_blocks(text)
-    final = _assessment((text, images, pruned), threshold)
+    final = _assessment((text, images, pruned), threshold) if closed else state
     blank = (known_image and not visual and final["effectiveChars"] == 0
              and not final["hasImages"])
     flags = []
@@ -278,6 +278,12 @@ def process_page_quality(
         attempt["selected"] = attempt["attempt"] == selected_attempt
     retry_info = None
     if attempts:
+        context = {k: v for k, v in (log_context or {}).items() if k in ("logId", "workerPid", "pageIndex")}
+        for item in attempts:
+            logger.info(json.dumps({**context, "event": "quality_retry", **{
+                k: item[k] for k in ("attempt", "reason", "selected", "status")}}))
+        logger.info(json.dumps({**context, "event": "quality_selection", "selectedAttempt": selected_attempt,
+                                "selectionReason": selection_reason}))
         retry_info = {
             "reason": ("repetition_hallucination:" + original["hallucination"]
                        if original["hallucination"] else "low_text_page"),

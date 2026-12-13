@@ -1,0 +1,43 @@
+name: Publish PaddleOCR-VL 1.8
+on:
+  push:
+    branches: [codex/release-v1.8]
+    paths:
+      - 'deploy/**'
+      - '.github/workflows/publish.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency: publish-paddleocr-vl-1-8
+
+jobs:
+  publish:
+    if: github.repository == 'chosenecho/paddleocr-vl-deploy' && github.ref == 'refs/heads/codex/release-v1.8'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      IMAGE: ghcr.io/chosenecho/paddleocr-vl-deploy
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Compose and gateway
+        run: |
+          docker compose -f deploy/compose.yml config --quiet
+          python -m pip install -r requirements-dev.txt
+          python -m unittest discover -s tests -v
+      - name: Build and smoke test the gateway without model downloads
+        run: |
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE:1.8" deploy
+          docker run --rm --network none --entrypoint python "$IMAGE:1.8" -c 'import server_pool as g; assert g._model_identity()["model"] == "PaddleOCR-VL-1.8-0.9B"'
+      - name: Publish version and latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:1.8"
+          docker tag "$IMAGE:1.8" "$IMAGE:latest"
+          docker push "$IMAGE:latest"

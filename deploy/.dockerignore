@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!server_pool.py
+!input_files.py
+!quality.py
+!worker_pool.py
+!bench_test.py

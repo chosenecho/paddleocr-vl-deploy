@@ -7,6 +7,8 @@ from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 import inspect
+import json
+import logging
 import multiprocessing as mp
 import os
 import queue
@@ -52,6 +54,17 @@ class _Request:
     result: asyncio.Future
     enqueued: float
     timer: asyncio.TimerHandle | None = None
+    started: float | None = None
+
+    def log(self, event, **details):
+        if not self.args or not isinstance(self.args[0], dict):
+            return
+        now = asyncio.get_running_loop().time()
+        start = self.started if self.started is not None else now
+        logging.getLogger("ocr.pool").info(json.dumps({
+            "event": event, "logId": self.args[0].get("logId"), "queueSec": start - self.enqueued,
+            "executionSec": now - start, **details,
+        }))
 
 
 class WorkerPool:
@@ -217,6 +230,7 @@ class WorkerPool:
         try:
             return await asyncio.shield(req.result)
         except asyncio.CancelledError:
+            req.log("pool_request_cancelled")
             if req in self._queue:
                 self._queue.remove(req)
                 if req.timer:
@@ -231,6 +245,7 @@ class WorkerPool:
         if req not in self._queue:
             return
         self._queue.remove(req)
+        req.log("pool_request_rejected", reason="queue_timeout")
         req.result.set_exception(QueueTimeout("worker queue wait timed out"))
         self._update_idle()
 
@@ -238,6 +253,7 @@ class WorkerPool:
         if req.timer:
             req.timer.cancel()
         try:
+            req.started = self._loop.time()
             future = self._executor.submit(req.fn, *req.args, **req.kwargs)
         except Exception as exc:
             req.result.set_exception(PoolUnavailable(str(exc)))
@@ -251,11 +267,14 @@ class WorkerPool:
         try:
             result = future.result()
         except BaseException as exc:
+            req.log("pool_request_failed", errorType=type(exc).__name__)
             if isinstance(exc, BrokenProcessPool):
                 self._break(str(exc))
             if not req.result.done():
                 req.result.set_exception(exc)
         else:
+            data = result.get("result") if isinstance(result, dict) else None
+            req.log("pool_request_complete", workerPid=data.get("workerPid") if isinstance(data, dict) else None)
             if not req.result.done():
                 req.result.set_result(result)
         while self._queue and len(self._running) < self.max_workers and self._state in ("ready", "draining"):
@@ -315,6 +334,19 @@ class WorkerPool:
             if self._monitor is not None:
                 self._monitor.cancel()
                 await asyncio.gather(self._monitor, return_exceptions=True)
+            # Uvicorn can re-raise SIGTERM immediately after lifespan shutdown.
+            # Give the executor time to send its sentinels and reap GPU workers.
+            workers = tuple((getattr(self._executor, "_processes", None) or {}).values())
             self._shutdown_executor()
             self._close_reports()
+            if drained and workers:
+                deadline = asyncio.get_running_loop().time() + 5
+                while any(p.exitcode is None for p in workers):
+                    if asyncio.get_running_loop().time() >= deadline:
+                        for proc in workers:
+                            if proc.exitcode is None:
+                                proc.terminate()
+                        drained = False
+                        break
+                    await asyncio.sleep(0.05)
         return drained

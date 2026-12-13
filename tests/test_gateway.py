@@ -10,7 +10,7 @@ import unittest
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 
@@ -77,6 +77,17 @@ class GatewayTests(unittest.TestCase):
 
         with patch.object(gateway.httpx, "AsyncClient", return_value=UnhealthyBackend()):
             self.assertEqual(self.client.get("/health").status_code, 503)
+
+    def test_readiness_requires_the_served_model(self):
+        for model, status in [(gateway.VLM_MODEL_NAME, 200), ("other", 503), (None, 503)]:
+            client = AsyncMock()
+            client.__aenter__.return_value = client
+            client.get.side_effect = [
+                gateway.httpx.Response(200),
+                gateway.httpx.Response(200, json={"data": [{"id": model}]}),
+            ]
+            with patch.object(gateway.httpx, "AsyncClient", return_value=client):
+                self.assertEqual(self.client.get("/ready").status_code, status)
 
     def test_request_validation_and_parameter_passthrough(self):
         for payload in ({}, {"file": "x", "files": ["y"]}, {"files": [""]}):
@@ -154,6 +165,14 @@ class InputPreflightTests(unittest.TestCase):
 
 
 class RealWorkerPoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_drained_shutdown_reaps_spawn_workers(self):
+        pool = WorkerPool(max_workers=2, startup_timeout_sec=15)
+        await pool.start()
+        workers = list(pool._executor._processes.values())
+        self.assertTrue(await pool.close())
+        self.assertEqual([p.exitcode for p in workers], [0, 0])
+        self.assertTrue(await pool.close())
+
     async def test_real_spawn_executes_and_detects_worker_crash(self):
         failures = []
         pool = WorkerPool(max_workers=2, startup_timeout_sec=15, shutdown_grace_sec=2, on_broken=failures.append)
