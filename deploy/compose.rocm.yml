@@ -1,0 +1,19 @@
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.rocm
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    ipc: host
+    environment:
+      ROCM_MODEL_PATH: /models/PaddleOCR-VL-1.8
+    volumes:
+      - ${ROCM_MODEL_DIR:-./models/PaddleOCR-VL-1.8}:/models/PaddleOCR-VL-1.8:ro
+      - ${OCR_DATA_DIR:-./input}:${OCR_MOUNT_PATH:-/data}:ro
+    ports:
+      - "127.0.0.1:${OCR_API_PORT:-8080}:8080"

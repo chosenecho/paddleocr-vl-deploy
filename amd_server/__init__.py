@@ -1,0 +1,1 @@
+"""Single-card document server."""

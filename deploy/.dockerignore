@@ -5,3 +5,6 @@
 !quality.py
 !worker_pool.py
 !bench_test.py
+!rocm_server.py
+!requirements-rocm.txt
+!Dockerfile.rocm

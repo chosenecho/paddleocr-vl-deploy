@@ -32,3 +32,5 @@ progress.db-shm
 Thumbs.db
 .vscode/
 .idea/
+
+.hypothesis/

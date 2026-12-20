@@ -1,0 +1,9 @@
+# ROCm torch/torchvision are provided by the isolated device environment.
+transformers==5.18.0
+PyMuPDF==1.26.7
+Pillow==11.3.0
+numpy==2.5.3
+opencv-python-headless==4.11.0.86
+fastapi==0.142.2
+uvicorn==0.54.0
+httpx==0.28.1
