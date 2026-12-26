@@ -26,3 +26,17 @@
 日常本地回归用 `python -m unittest discover -s tests -p "test_amd*.py"`。`tests/amd_*.py` 包含真机验收工具，按需单独运行。过往设计见 [M7 质量改进](docs/M7_QUALITY_PLAN.md) 和 [M8 部署计划](docs/M8_PLAN.md)。
 
 [MIT License](LICENSE) 适用于本项目代码。基础模型和依赖遵循各自许可。
+
+## 提交前检查
+
+在仓库根目录运行以下命令。需要 Git、Python 3.11+ 和 uv 0.11.14。首次运行需要下载 Python 3.12 和依赖。
+
+~~~shell
+python tools/check.py
+~~~
+
+检查对象是 **Git 暂存区**。请先暂存要提交的改动，包括新增文件。脚本会提示尚未暂存的已跟踪修改，不会把未跟踪文件、当前虚拟环境或旧产物复制到检查目录。只检查文件时用 `python tools/check.py --files-only`。
+
+- 快速检查覆盖 Markdown 行内相对链接和标题锚点、常见私有数据文件与明文凭据特征。它不能识别所有秘密，提交前仍需核对文件清单。
+- 完整检查在临时目录创建新虚拟环境。核对 book-v1 指南、OpenAPI、任务示例和响应字段，运行 CPU 回归，检查部署包内文件及两次构建的哈希。Linux 还会检查部署脚本语法。
+- 分支推送、拉取请求及手动触发会在 Windows 和 Ubuntu 运行同一入口。日常检查不连接算力机，不发布产物。真机验收按需单独运行。

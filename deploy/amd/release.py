@@ -19,7 +19,18 @@ def package(target):
         *ROOT.glob("amd_server/*.py"),
         ROOT / "amd_server/requirements.txt",
         ROOT / "docs/BOOK_API.md",
-        *[p for p in (ROOT / "deploy/amd").iterdir() if p.is_file()],
+        *(
+            ROOT / "deploy/amd" / name
+            for name in (
+                "doctor.sh",
+                "guard.ps1",
+                "install.sh",
+                "release.py",
+                "requirements.lock",
+                "seed.py",
+                "switch.sh",
+            )
+        ),
     ]
     with (
         target.open("wb") as f,
@@ -27,6 +38,8 @@ def package(target):
         tarfile.open(mode="w", fileobj=gz) as tar,
     ):
         for file in sorted(include):
+            if file.is_symlink() or not file.resolve().is_relative_to(ROOT):
+                raise ValueError(f"Unexpected release file: {file.name}")
             name = file.relative_to(ROOT).as_posix()
             data = file.read_bytes().replace(b"\r\n", b"\n")
             entry = tarfile.TarInfo(name)
