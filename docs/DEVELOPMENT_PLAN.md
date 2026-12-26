@@ -1,5 +1,7 @@
 # PaddleOCR-VL 1.8 开发计划
 
+> 本文属于[传统逐页网关](GATEWAY.md)。家庭算力机整书服务请看 [AMD 运维手册](AMD_OPERATIONS.md) 和 [正式验收](M8_ACCEPTANCE.md)。
+
 > 2026-12-13 更新：本计划保留原始对照标准。现行代码仅提供 1.8 和 vLLM，历史基线与旧网关兼容方案已退出运行路径。当前分发方法见[部署说明](DEPLOYMENT.md)。
 
 2026-12-12 · 适用于 `paddleocr-vl-deploy` 与 `paddleocr-vl-scan` · [本地实施结果](LOCAL_VALIDATION.md) · [单卡实测与待验收项目](GPU_VALIDATION.md)

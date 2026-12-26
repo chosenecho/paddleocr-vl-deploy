@@ -3,37 +3,51 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
 import tempfile
 import time
 from . import service as s
+from .quality import PageResult
+
+FORMAT = 3
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def asset_name(name):
+    prefix = "review-" if name.startswith("review/") else ""
+    return prefix + Path(name).name
+
+
 def save(row, n, result):
-    text, images, issues = result
+    text, images, issues = result[:3]
     root = s.directory(row["id"])
     suffix = f"{n}-{row['attempt']}"
     dest = root / suffix
     with tempfile.TemporaryDirectory(dir=root) as tmp:
-        from pathlib import Path
-
         folder = Path(tmp) / "page"
         folder.mkdir()
         for name, data in images.items():
-            (folder / Path(name).name).write_bytes(data)
+            (folder / asset_name(name)).write_bytes(data)
         data = json.dumps(
-            [text, {k: digest(v) for k, v in images.items()}, issues]
+            dict(
+                version=FORMAT,
+                page=n,
+                text=text,
+                images={k: digest(v) for k, v in images.items()},
+                issues=issues,
+                evidence=getattr(result, "evidence", {}),
+            )
         ).encode()
         (folder / "page.json").write_bytes(data)
         with s.db() as c:
             c.execute("begin immediate")
             if not c.execute(
-                "update tasks set done=?,updated=? where id=? and attempt=? and state='running'",
-                (n, time.time(), row["id"], row["attempt"]),
+                "update tasks set done=(select count(*) from checkpoint where task=? and page<>?)+1,updated=? where id=? and attempt=? and state='running'",
+                (row["id"], n, time.time(), row["id"], row["attempt"]),
             ).rowcount:
                 raise InterruptedError
             os.replace(folder, dest)
@@ -44,8 +58,6 @@ def save(row, n, result):
 
 
 def load(row, n):
-    from pathlib import Path
-
     with s.db() as c:
         entry = c.execute(
             "select * from checkpoint where task=? and page=?", (row["id"], n)
@@ -57,20 +69,37 @@ def load(row, n):
         data = (folder / "page.json").read_bytes()
         if digest(data) != entry["digest"]:
             return None
-        text, hashes, issues = json.loads(data)
+        record = json.loads(data)
+        if (
+            not isinstance(record, dict)
+            or record.get("version") != FORMAT
+            or record.get("page") != n
+        ):
+            return None
+        hashes = record["images"]
         images = {}
         for name, expected in hashes.items():
-            data = (folder / Path(name).name).read_bytes()
+            data = (folder / asset_name(name)).read_bytes()
             if digest(data) != expected:
                 return None
             images[name] = data
-        return text, images, issues
-    except FileNotFoundError:
+        return PageResult(record["text"], images, record["issues"], record["evidence"])
+    except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+def lock_result(file, *, exclusive=False):
+    # Linux locks disappear on process death. Windows open handles deny unlink.
+    if os.name == "posix":
+        import fcntl
+
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(file, mode | fcntl.LOCK_NB)
 
 
 def clean(id):
     with s.db() as c:
+        c.execute("begin immediate")
         row = c.execute("select * from tasks where id=?", (id,)).fetchone()
         if not row or row["state"] not in (
             "ready",
@@ -85,6 +114,11 @@ def clean(id):
                 return
             for p in root.iterdir():
                 if p.name == "result.zip" and row["state"] == "ready":
+                    continue
+                if p.name == "result.zip" and os.name == "posix":
+                    with p.open("rb") as f:
+                        lock_result(f, exclusive=True)
+                        p.unlink()
                     continue
                 if p.is_dir():
                     shutil.rmtree(p)
@@ -101,7 +135,7 @@ def sweep(now=None):
         c.execute(
             """update tasks set state='expired',updated=? where
                     (state='ready' and updated<=?) or (state='failed' and updated<=?)""",
-            (now, now - 72 * 3600, now - 24 * 3600),
+            (now, now - s.RESULT_HOURS * 3600, now - 24 * 3600),
         )
         rows = c.execute(
             "select id,updated,state from tasks where state in ('ready','delivered','cancelled','expired')"
@@ -118,5 +152,8 @@ def sweep(now=None):
                     (row["id"], row["state"]),
                 )
     for p in s.ROOT.glob("*.upload"):
-        if p.stat().st_mtime <= now - 3600:
-            p.unlink(missing_ok=True)
+        try:
+            if p.stat().st_mtime <= now - 3600:
+                p.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass

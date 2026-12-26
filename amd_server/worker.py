@@ -1,10 +1,13 @@
 import hashlib
+import tempfile
+from pathlib import Path
 import os
 import time
-import traceback
+from . import pipeline
 from .book import publish, process_page
 from .document import pages
-from .engine import Engine
+from .engine import DeviceUnavailable, Engine
+from .contract import Probe
 from .service import init, db, directory
 from . import service, journal
 
@@ -14,7 +17,10 @@ def claim():
         c.execute("begin immediate")
         return c.execute(
             """update tasks set state='running',attempt=attempt+1,updated=?
-           where id=(select id from tasks where state='queued' order by updated limit 1)
+           where id=(select q.id from tasks q left join (
+             select owner,count(*) as active from tasks where state='running' group by owner
+           ) r on q.owner=r.owner where q.state='queued'
+           order by coalesce(r.active,0),q.updated limit 1)
            returning *""",
             (time.time(),),
         ).fetchone()
@@ -33,7 +39,6 @@ def update(row, fields, params):
 
 def execute(engine, row):
     root = directory(row["id"])
-    target = root / "result.zip"
 
     def records():
         for page in pages(root / row["source"]):
@@ -44,38 +49,101 @@ def execute(engine, row):
                 journal.save(row, page.number, result)
             yield page.number, result
 
-    publish(records(), row["pages"], target)
-    with target.open("rb") as f:
-        checksum = hashlib.file_digest(f, "sha256").hexdigest()
-    if update(
-        row,
-        "state='ready',done=pages,checksum=?,size=?",
-        (checksum, target.stat().st_size),
-    ):
+    finish(row, records())
+
+
+def finish(row, records):
+    root = directory(row["id"])
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        candidate = Path(tmp) / "checked.zip"
+        reviews = publish(records, row["pages"], candidate)
+        with candidate.open("rb+") as f:
+            checksum = hashlib.file_digest(f, "sha256").hexdigest()
+            os.fsync(f.fileno())
+        with db() as c:
+            c.execute("begin immediate")
+            if not c.execute(
+                """update tasks set state='ready',done=pages,reviewPages=?,checksum=?,size=?,updated=?
+                where id=? and state='running' and attempt=?""",
+                (
+                    reviews,
+                    checksum,
+                    candidate.stat().st_size,
+                    time.time(),
+                    row["id"],
+                    row["attempt"],
+                ),
+            ).rowcount:
+                raise InterruptedError
+            os.replace(candidate, root / "result.zip")
+    try:
         journal.clean(row["id"])
+    except OSError:
+        pass  # Durable ready state is also the janitor's retry record.
+
+
+def record_probe(device=None, error=None):
+    """Only publish a completed warmup or a sanitized failure for this release."""
+    probe = Probe(
+        version=Path.cwd().resolve().name,
+        checkedAt=time.time(),
+        device=device,
+        error=error,
+    )
+    tmp = service.ROOT / "probe.tmp"
+    tmp.write_text(probe.model_dump_json(), encoding="utf8")
+    tmp.replace(service.ROOT / "probe.json")
+
+
+def load_engine(directory):
+    try:
+        engine = Engine(directory)
+    except Exception as exc:
+        code = "model_load_failed"
+        if isinstance(exc, DeviceUnavailable):
+            code = "rocm_unavailable"
+        elif isinstance(exc, FileNotFoundError):
+            code = "model_files_missing"
+        elif isinstance(exc, ImportError):
+            code = "runtime_dependency_missing"
+        elif isinstance(exc, MemoryError) or "out of memory" in str(exc).lower():
+            code = "out_of_memory"
+        record_probe(error=code)
+        raise
+    record_probe(device=engine.info)
+    return engine
 
 
 def run():
-    import fcntl
 
     init()
     lock = (service.ROOT / "worker.lock").open("a")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     with db() as c:
         c.execute("update tasks set state='queued' where state='running'")
-    engine = Engine(os.environ["MODEL"])
+    if os.getenv("OCR_MANAGED"):
+        from . import scheduler
+        import signal
+
+        signal.signal(signal.SIGTERM, scheduler.stop)
+        if scheduler.blocked():
+            return
+    engine = load_engine(os.environ["MODEL"])
     print("device ready", engine.info, flush=True)
     try:
-        while True:
-            row = claim()
-            if row is None:
-                time.sleep(0.25)
-                continue
-            try:
-                execute(engine, row)
-            except Exception as exc:
-                traceback.print_exc()
-                update(row, "state='failed',error=?", (type(exc).__name__,))
+        if os.getenv("OCR_MANAGED"):
+            from .scheduler import session
+
+            session(engine)
+        else:
+            pipeline.run(engine)
     finally:
         engine.close()
 

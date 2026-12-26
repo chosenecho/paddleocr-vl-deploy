@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-import cv2
+from .layout import foreground, layout, runs
 import numpy as np
 import pymupdf
 from PIL import Image, ImageOps
@@ -16,7 +16,7 @@ class Page:
     figures: list[tuple[int, int, int, int]]
 
 
-def pages(source):
+def pages(source, *, only=None):
     path = Path(source)
     if path.suffix.lower() != ".pdf":
         with Image.open(path) as im:
@@ -27,7 +27,8 @@ def pages(source):
     with pymupdf.open(path) as doc:
         if doc.needs_pass or not doc.is_pdf or not len(doc):
             raise ValueError("Unreadable PDF")
-        for number, page in enumerate(doc, 1):
+        for number in [only] if only is not None else range(1, len(doc) + 1):
+            page = doc[number - 1]
             scale = min(150 / 72, 1800 / max(page.rect.width, page.rect.height))
             matrix = pymupdf.Matrix(scale, scale)
             pix = page.get_pixmap(matrix=matrix, alpha=False)
@@ -44,81 +45,17 @@ def pages(source):
             yield Page(number, im, sorted(set(figures), key=lambda r: r[1]))
 
 
-def runs(mask):
-    edges = np.flatnonzero(np.diff(np.r_[False, mask, False]))
-    return list(zip(edges[::2].tolist(), edges[1::2].tolist()))
-
-
 def ink(image):
-    return np.asarray(image.convert("L")) < 225
-
-
-def locate(image):
-    """Find isolated non-text regions. Never crop the entire scanned sheet."""
-    w, h = image.size
-    pixels = np.asarray(image)
-    mask = ink(image).astype("uint8")
-    color = (np.ptp(pixels, axis=2) > 18).astype("uint8")
-    joined = cv2.morphologyEx(mask | color, cv2.MORPH_CLOSE, np.ones((5, 9), "uint8"))
-    regions = []
-    for contour in cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[
-        0
-    ]:
-        x, y, a, b = cv2.boundingRect(contour)
-        if a < max(50, w * 0.12) or b < max(42, h * 0.07) or a * b > w * h * 0.72:
-            continue
-        m = mask[y : y + b, x : x + a]
-        # Reject sparse ruled tables, page frames and neighboring text lines.
-        if (
-            color[y : y + b, x : x + a].mean() < 0.08
-            and np.median(m.mean(axis=1)) < 0.2
-        ):
-            continue
-        regions.append(
-            (max(0, x - 3), max(0, y - 3), min(w, x + a + 3), min(h, y + b + 3))
-        )
-    return sorted(regions, key=lambda r: r[1])
+    return foreground(image)
 
 
 def regions(page):
-    image = page.image
-    boxes = page.figures or locate(image)
-    text = image.copy()
-    for box in boxes:
-        text.paste("white", box)
-    mask = ink(text)
-    # A continuous central gutter with multiple aligned lines on both sides.
-    columns = [(0, image.width)]
-    for left, right in runs(~mask.any(axis=0)):
-        if (
-            right - left < 0.045 * image.width
-            or not 0.36 * image.width < (left + right) / 2 < 0.64 * image.width
-        ):
-            continue
-        if all(
-            len(runs(m.any(axis=1))) >= 3 for m in (mask[:, :left], mask[:, right:])
-        ):
-            mid = (left + right) // 2
-            columns = [(0, mid), (mid, image.width)]
-            break
-    for x0, x1 in columns:
-        y = 0
-        for box in boxes:
-            if not x0 <= (box[0] + box[2]) / 2 < x1:
-                continue
-            stop = box[1]
-            # Preserve text beside a floating illustration.
-            if mask[stop : box[3], x0:x1].any():
-                stop = box[3]
-            if stop > y and mask[y:stop, x0:x1].any():
-                yield "text", text.crop((x0, y, x1, stop))
-            yield "figure", image.crop(box)
-            y = max(y, box[3])
-        if mask[y:, x0:x1].any():
-            yield "text", text.crop((x0, y, x1, image.height))
+    for r, crop in layout(page):
+        yield r.kind, crop
 
 
 def recognize(engine, image, limit=1024, *, split=True):
+    original = image
     mask = ink(image)
     ys, xs = np.nonzero(mask)
     if not len(xs):
@@ -154,7 +91,10 @@ def recognize(engine, image, limit=1024, *, split=True):
                 *halves[1][1],
             ]
     if "truncated" in flags or "repetition" in flags or "empty" in flags:
-        second = engine.read(image, min(4096, limit * 2))
+        second = engine.read(
+            ImageOps.expand(original, 32, "white") if "empty" in flags else image,
+            min(4096, limit * 2),
+        )
         if not second["flags"] or len(second["text"]) > len(result["text"]):
             result = second
     if not result["text"] or "truncated" in result["flags"]:

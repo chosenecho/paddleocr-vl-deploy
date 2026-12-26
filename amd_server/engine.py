@@ -12,7 +12,8 @@ def flags(text, capped):
         problems.append("truncated")
     if not text.strip():
         problems.append("empty")
-    if re.search(r"(.{5,100}?)\1{3,}", text, re.S):
+    # Alignment spaces in covers and tables can be longer than an OCR loop.
+    if re.search(r"(.{5,100}?)\1{3,}", re.sub(r"\s+", " ", text), re.S):
         problems.append("repetition")
     return problems
 
@@ -33,6 +34,10 @@ def single_image(path):
         return im.convert("RGB")
 
 
+class DeviceUnavailable(RuntimeError):
+    """The installed PyTorch build cannot access an AMD device."""
+
+
 class Engine:
     def __init__(self, directory):
         self.ready = False
@@ -42,12 +47,18 @@ class Engine:
         import torch
 
         if not torch.version.hip or not torch.cuda.is_available():
-            raise RuntimeError("ROCm device unavailable")
+            raise DeviceUnavailable("ROCm device unavailable")
         from transformers import AutoProcessor, AutoModelForImageTextToText
         from PIL import Image, ImageDraw
 
         self.torch = torch
         self.device = torch.device("cuda:0")
+        props = torch.cuda.get_device_properties(self.device)
+        # ROCm exposes the device via torch.cuda. Test the selected backend
+        # with a tiny BF16 operation before allocating model weights.
+        value = torch.ones((16, 16), device=self.device, dtype=torch.bfloat16)
+        if (value @ value)[0, 0].item() != 16:
+            raise DeviceUnavailable("ROCm BF16 self-check failed")
         self.processor = AutoProcessor.from_pretrained(root, local_files_only=True)
         self.model = (
             AutoModelForImageTextToText.from_pretrained(
@@ -66,34 +77,48 @@ class Engine:
         probe = self.read(warm, 32)
         if not probe["text"]:
             raise RuntimeError("Empty warmup")
-        self.ready = True
+        free, total = torch.cuda.mem_get_info(self.device)
         self.info = dict(
             gpu=torch.cuda.get_device_name(),
+            architecture=getattr(props, "gcnArchName", None),
             hip=torch.version.hip,
             torch=torch.__version__,
             device=str(self.device),
             precision="bf16",
             attention="sdpa",
-            freeBytes=torch.cuda.mem_get_info()[0],
+            use_cache=True,
+            totalBytes=total,
+            freeBytes=free,
         )
+        self.ready = True
 
     def read(self, image, limit=1024):
+        return self.read_batch([image], limit)[0]
+
+    def read_batch(self, images, limit=1024):
+        if not images:
+            return []
         torch = self.torch
         if not 1 <= limit <= 4096:
             raise ValueError("Invalid generation limit")
         torch.cuda.reset_peak_memory_stats()
         start = perf_counter()
-        conversation = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "image": image},
-                    {"type": "text", "text": "OCR:"},
-                ],
-            }
+        conversations = [
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "image": image},
+                        {"type": "text", "text": "OCR:"},
+                    ],
+                }
+            ]
+            for image in images
         ]
+        self.processor.tokenizer.padding_side = "left"
         inputs = self.processor.apply_chat_template(
-            conversation,
+            conversations,
+            processor_kwargs={"padding": True},
             add_generation_prompt=True,
             tokenize=True,
             return_dict=True,
@@ -104,24 +129,37 @@ class Engine:
         torch.cuda.synchronize()
         prepared = perf_counter()
         with torch.inference_mode():
-            ids = self.model.generate(**inputs, max_new_tokens=limit, do_sample=False)
+            # The checkpoint disables caching by default. Reuse the image and
+            # prefix within this generation, never between requests.
+            ids = self.model.generate(
+                **inputs, max_new_tokens=limit, do_sample=False, use_cache=True
+            )
         torch.cuda.synchronize()
         end = perf_counter()
-        tokens = ids[0, inputs["input_ids"].shape[1] :].tolist()
+        generated = ids[:, inputs["input_ids"].shape[1] :].tolist()
         eos = self.model.generation_config.eos_token_id
         stops = eos if isinstance(eos, list) else [eos]
-        capped = len(tokens) >= limit and tokens[-1] not in stops
-        text = self.processor.decode(tokens, skip_special_tokens=True).strip()
-        return dict(
-            text=text,
-            flags=flags(text, capped),
-            size=image.size,
-            tokens=len(tokens),
-            finish="limit" if capped else "eos",
-            inputMs=round((prepared - start) * 1000, 2),
-            modelMs=round((end - prepared) * 1000, 2),
-            peakBytes=torch.cuda.max_memory_allocated(),
-        )
+        results = []
+        for image, tokens in zip(images, generated, strict=True):
+            # Padding after a row's first stop is not generated content.
+            stop = next((i for i, t in enumerate(tokens) if t in stops), None)
+            if stop is not None:
+                tokens = tokens[: stop + 1]
+            capped = stop is None and len(tokens) >= limit
+            text = self.processor.decode(tokens, skip_special_tokens=True).strip()
+            results.append(
+                dict(
+                    text=text,
+                    flags=flags(text, capped),
+                    size=image.size,
+                    tokens=len(tokens),
+                    finish="limit" if capped else "eos",
+                    inputMs=round((prepared - start) * 1000, 2),
+                    modelMs=round((end - prepared) * 1000, 2),
+                    peakBytes=torch.cuda.max_memory_allocated(),
+                )
+            )
+        return results
 
     def close(self):
         self.ready = False

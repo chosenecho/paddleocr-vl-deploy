@@ -1,5 +1,7 @@
 # 部署 PaddleOCR-VL 1.8
 
+> 本文属于[传统逐页网关](GATEWAY.md)。家庭算力机整书服务请看 [AMD 运维手册](AMD_OPERATIONS.md) 和 [正式验收](M8_ACCEPTANCE.md)。
+
 ## 安装与启停
 
 服务器需要 Linux x86-64、NVIDIA GPU、可供 Docker 使用的 GPU 运行环境和支持 `gpus: all` 的 Compose。只有客户端时，直接连接已部署的网关即可。没有 Docker 的租用实例无法直接使用本部署包。两项服务共用一张显卡，显存和启动耗时取决于驱动、模型缓存及并发设置。

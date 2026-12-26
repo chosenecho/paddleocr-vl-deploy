@@ -1,4 +1,6 @@
-# API 参考文档
+# 传统网关 API 参考文档
+
+家庭算力机上的 AMD 整书服务使用 [book-v1 契约](BOOK_API.md)，入口为 `POST /tasks`。本页仅描述原网关。
 
 网关仅支持 PaddleOCR-VL 1.8。客户端检查 `GET /health`、`GET /ready` 及成功响应 `result` 中的 `modelIdentity`，拒绝身份缺失、混合节点或扫描中途身份变化。网关就绪检查会核对 vLLM 公布的模型名。
 

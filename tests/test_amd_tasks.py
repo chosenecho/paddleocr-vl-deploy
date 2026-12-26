@@ -132,3 +132,98 @@ class Tasks(unittest.TestCase):
         calls = engine.calls
         execute(engine, row)
         self.assertEqual(engine.calls, calls)
+
+    def test_download_crosses_expiry(self):
+        tid = self.post()
+        row = claim()
+        execute(Stub(), row)
+        response = s.download(tid, row["owner"])
+        result = s.directory(tid) / "result.zip"
+        now = time.time() + 73 * 3600
+        journal.sweep(now)
+        self.assertTrue(result.exists())
+        self.assertEqual(self.c.get("/tasks/" + tid + "/result").status_code, 409)
+        import asyncio
+
+        async def drain():
+            return b"".join([chunk async for chunk in response.body_iterator])
+
+        self.assertEqual(asyncio.run(drain()), result.read_bytes())
+        journal.sweep(now)
+        self.assertFalse(result.exists())
+
+    def test_publish_abort_and_stale_publisher(self):
+        from amd_server import worker
+        import os
+
+        tid = self.post()
+        old = claim()
+        root = s.directory(tid)
+        swap = os.replace
+
+        def fail_after_swap(src, dest):
+            swap(src, dest)
+            if Path(dest).name == "result.zip":
+                raise OSError("crash before commit")
+
+        with patch.object(os, "replace", fail_after_swap), self.assertRaises(OSError):
+            execute(Stub(), old)
+        self.assertTrue((root / "source.pdf").exists())
+        self.assertEqual(self.c.get("/tasks/" + tid + "/result").status_code, 409)
+        with s.db() as c:
+            c.execute("update tasks set state='queued'")
+        new = claim()
+        execute(Stub(), new)
+        data = (root / "result.zip").read_bytes()
+        with self.assertRaises(InterruptedError):
+            worker.finish(old, [(1, ("stale", {}, []))])
+        self.assertEqual(data, (root / "result.zip").read_bytes())
+
+    def test_disk_full_cancel_and_cleanup_restart(self):
+        tid = self.post()
+        row = claim()
+        with (
+            patch.object(Path, "write_bytes", side_effect=OSError(28, "disk full")),
+            self.assertRaises(OSError),
+        ):
+            execute(Stub(), row)
+        self.assertTrue((s.directory(tid) / row["source"]).exists())
+        with patch.object(Path, "unlink", side_effect=PermissionError):
+            self.c.delete("/tasks/" + tid).raise_for_status()
+        with self.assertRaises(InterruptedError):
+            journal.save(row, 1, ("late", {}, []))
+        s.init()
+        journal.sweep()
+        self.assertFalse(s.directory(tid).exists())
+
+    def test_failed_local_save_and_lost_ack(self):
+        from amd_server.receipt import receive
+
+        tid = self.post()
+        execute(Stub(), claim())
+        base = "/tasks/" + tid
+        st = self.c.get(base).json()
+        out = self.root / "download.zip"
+        with (
+            patch("amd_server.receipt.os.fsync", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            receive(self.c, base, st, out)
+        for bad in [dict(st, checksum="wrong"), dict(st, size=1)]:
+            with self.assertRaises(ValueError):
+                receive(self.c, base, bad, out)
+        self.assertFalse(out.exists())
+        post = self.c.post
+
+        def lost(*args, **kwargs):
+            post(*args, **kwargs).raise_for_status()
+            raise TimeoutError
+
+        with (
+            patch.object(self.c, "post", side_effect=lost),
+            self.assertRaises(TimeoutError),
+        ):
+            receive(self.c, base, st, out)
+        self.assertTrue(out.exists())
+        receive(self.c, base, st, out)
+        self.assertFalse(s.directory(tid).exists())

@@ -1,5 +1,7 @@
 # PaddleOCR-VL 1.8 本地验收记录
 
+> 本文属于[传统逐页网关](GATEWAY.md)。家庭算力机整书服务请看 [AMD 运维手册](AMD_OPERATIONS.md) 和 [正式验收](M8_ACCEPTANCE.md)。
+
 > 此记录保留当时的双版本测试结论。现行代码仅运行 1.8，本地联调脚本只比较 full、shadow 和 hybrid。后续实机结果见[单卡验收](GPU_VALIDATION.md)。
 
 2026-12-12 · 部署端基准 `7f0feff` · 扫描端基准 `b504c85`

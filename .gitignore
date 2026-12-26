@@ -15,6 +15,7 @@ pip-*/
 logs/
 cache/
 output/
+/ocr-data/
 _chunks/
 progress.db
 progress.db-journal

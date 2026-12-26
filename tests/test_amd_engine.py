@@ -29,4 +29,6 @@ class DeviceGuards(unittest.TestCase):
         self.assertEqual(flags("   ", False), ["empty"])
         self.assertEqual(flags("first line", True), ["truncated"])
         self.assertEqual(flags("abcde" * 5, True), ["truncated", "repetition"])
+        self.assertEqual(flags("Series" + " " * 40 + "No. 4", False), [])
+        self.assertEqual(flags("long text\n" * 5, False), ["repetition"])
         self.assertEqual(flags("1234", False), [])

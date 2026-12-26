@@ -1,47 +1,32 @@
-# PaddleOCR-VL 1.8 GPU 推理网关
+# PaddleOCR-VL 1.8 整书识别服务
 
-当前 Server 产品方向、AMD 单卡架构、开发进度、验收结果和未完成事项统一记录在 [Server 说明](docs/SERVER.md)。下文保留现有 NVIDIA 部署方式、HTTP 接口和 ROCm 原型的运行资料，不代表 AMD Server 已达到最终目标。
+将一份 PDF 或图片交给算力机，取回包含 Markdown、页码索引和质量报告的 ZIP。服务端负责拆页、排队、识别、恢复和打包。应用只需通过 HTTP 提交和领取。
 
-面向 Linux x86-64 NVIDIA GPU 服务器。模型固定为 PaddleOCR-VL-1.8-0.9B，版面检测使用 PP-DocLayoutV4。网关镜像提供 HTTP 接口、并发调度、批量处理和单页质量重试，配套的官方 vLLM 推理容器负责模型生成。Windows、macOS 和 Linux 客户端都可通过 HTTP 使用。
+## 从这里开始
 
-## 启动
+| 想做什么 | 去哪里 |
+|---|---|
+| 扫描本地 PDF | 在配套仓库 `paddleocr-vl-scan` 运行 `python scan.py "书名.pdf"`，结果保存在原件旁 |
+| 给自己的程序接入 OCR | [book-v1 调用指南](docs/BOOK_API.md) 包含连接、授权、提交、下载校验与确认清理 |
+| 查服务状态、部署或回退 | [AMD 运维手册](docs/AMD_OPERATIONS.md) |
+| 看支持范围和实测效果 | [服务端 PRD](docs/SERVER.md) · [正式验收](docs/M8_ACCEPTANCE.md) · [真实 PDF 质量记录](docs/PDF_QUALITY.md) |
+| 在隔离环境开发和验证 | [开发说明](amd_server/README.md) |
 
-在具备 NVIDIA 容器运行环境和 Docker Compose 2.30+ 的服务器上，取得 `deploy/compose.yml` 和 `deploy/vllm_config.yml`，放在同一目录。以下命令从仓库根目录运行。
+家庭算力机使用 WSL2 和 RX 7800 XT。服务监听算力机回环端口 `18960`。已配置 SSH 时可运行 `pc tunnel 18960`，保持隧道开启，查看 [在线指南](http://127.0.0.1:18960/guide) 或 [OpenAPI](http://127.0.0.1:18960/openapi.json)。单文件脚本默认自行建立连接。
 
-```bash
-docker compose -f deploy/compose.yml pull
-docker compose -f deploy/compose.yml up -d --wait
-curl -fsS http://127.0.0.1:8080/ready
-```
+## 维护位置
 
-首次启动需要联网下载权重。普通停服保留缓存。
+| 修改范围 | 代码 | 同步更新 |
+|---|---|---|
+| HTTP、任务状态和交付格式 | `amd_server/service.py`、`contract.py`、`book.py` | [接口契约](docs/BOOK_API.md) 同时供线上 `/guide` 读取，核对 OpenAPI 和调用方兼容性 |
+| 推理、调度和恢复 | `amd_server/engine.py`、`worker.py`、`scheduler.py`、`pipeline.py`、`journal.py` | 能力或限制变更写入 [PRD](docs/SERVER.md) |
+| 版面、读序和质量 | `amd_server/document.py`、`layout.py`、`quality.py` | 样本、现象和复验结果写入 [质量记录](docs/PDF_QUALITY.md) |
+| 安装、升级和回退 | `deploy/amd/` | 操作步骤写入 [运维手册](docs/AMD_OPERATIONS.md)，实测结果单独记录 |
 
-```bash
-docker compose -f deploy/compose.yml down
-```
+日常本地回归用 `python -m unittest discover -s tests -p "test_amd*.py"`。`tests/amd_*.py` 包含真机验收工具，按需单独运行。过往设计见 [M7 质量改进](docs/M7_QUALITY_PLAN.md) 和 [M8 部署计划](docs/M8_PLAN.md)。
 
-网关镜像为 `ghcr.io/chosenecho/paddleocr-vl-deploy:1.8`，同步提供 `latest`。单独运行网关需要可用的配套推理服务。完整启动请使用 Compose。默认仅监听宿主机回环地址，远程使用请转发端口。
+## 已有逐页客户端
 
-```bash
-ssh -N -L 18080:127.0.0.1:8080 user@gpu-host
-```
-
-- [部署与调优](docs/DEPLOYMENT.md)包含持久卷、输入目录、源代码构建和排错方法。
-- [HTTP API](docs/API.md)包含 Base64 调用、响应结构、限制和质量标记。
-- [扫描客户端](https://github.com/chosenecho/paddleocr-vl-scan)在本地负责预检、PDF 渲染、断点续扫、Markdown 合并和导出。
+使用 `/layout-parsing` 和默认端口 `8080` 的程序请看 [传统网关启动说明](docs/GATEWAY.md)、[部署与调优](docs/DEPLOYMENT.md) 和 [逐页 API](docs/API.md)。这条路线包括 NVIDIA Docker 网关和早期 AMD ROCm 原型，使用独立的部署文件。发布传统 Docker 镜像不会升级整书服务。
 
 [MIT License](LICENSE) 适用于本项目代码。基础镜像、模型和依赖遵循各自许可。
-
-## AMD ROCm development backend
-
-RX 7000 series and other ROCm-compatible AMD GPUs can use a Transformers backend. It exposes the scan client's `/layout-parsing` page and Markdown response contract. This backend does not provide PaddleOCR layout boxes, server-side image crops, chart or seal recognition, orientation correction, or the NVIDIA gateway quality-retry pipeline. The scan client can create crops locally. Treat quality flags as informational until real-book acceptance is complete.
-
-On a ROCm Linux host with `/dev/kfd`, `/dev/dri`, and a matching ROCm PyTorch container, place PaddleOCR-VL-1.8 model files in `models/PaddleOCR-VL-1.8`, then run:
-
-```sh
-docker compose -f deploy/compose.rocm.yml build
-docker compose -f deploy/compose.rocm.yml up -d
-curl http://127.0.0.1:8080/health
-```
-
-Set `ROCM_MODEL_DIR` and `OCR_DATA_DIR` as needed. ROCm/PyTorch compatibility depends on host GPU and driver. The production NVIDIA stack remains `deploy/compose.yml`.
