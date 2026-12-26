@@ -226,16 +226,3 @@ CPU 子进程独立打开并渲染页面。页任务将待识别区域送入同�
 ## 7. 后续工作
 
 详见 [M7 实施记录](M7_QUALITY_PLAN.md)和[复验结果](PDF_QUALITY.md)。后续需关注手写边注、图文混排和新页面尺寸首次推理耗时。小册子结果不用于推算长书吞吐。
-
-## 8. 保留的参考文档
-
-下列文件保留原有部署、接口或历史验证信息，但不代表当前 AMD Server 的产品状态：
-
-- [逐页网关启动](GATEWAY.md) 和 [HTTP API](API.md)
-- [部署与调优](DEPLOYMENT.md)
-- [原开发计划](DEVELOPMENT_PLAN.md)
-- [原 GPU 验证](GPU_VALIDATION.md)
-- [原本地验证](LOCAL_VALIDATION.md)
-- 客户端仓库的 `docs/DEVELOPMENT.md` 与 `docs/DISTRIBUTION.md`
-
-已被本文合并的 PRD、架构、阶段计划和验收记录已删除。后续修改当前范围、架构或进度时，以本文为入口。

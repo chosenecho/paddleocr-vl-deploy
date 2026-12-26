@@ -25,8 +25,4 @@
 
 日常本地回归用 `python -m unittest discover -s tests -p "test_amd*.py"`。`tests/amd_*.py` 包含真机验收工具，按需单独运行。过往设计见 [M7 质量改进](docs/M7_QUALITY_PLAN.md) 和 [M8 部署计划](docs/M8_PLAN.md)。
 
-## 已有逐页客户端
-
-使用 `/layout-parsing` 和默认端口 `8080` 的程序请看 [传统网关启动说明](docs/GATEWAY.md)、[部署与调优](docs/DEPLOYMENT.md) 和 [逐页 API](docs/API.md)。这条路线包括 NVIDIA Docker 网关和早期 AMD ROCm 原型，使用独立的部署文件。发布传统 Docker 镜像不会升级整书服务。
-
-[MIT License](LICENSE) 适用于本项目代码。基础镜像、模型和依赖遵循各自许可。
+[MIT License](LICENSE) 适用于本项目代码。基础模型和依赖遵循各自许可。
