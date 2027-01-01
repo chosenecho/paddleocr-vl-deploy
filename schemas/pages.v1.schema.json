@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Book Artifact v1 pages.json",
+  "type": "array",
+  "minItems": 1,
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "codes": {"type": "array", "items": {"type": "string"}},
+    "reviewPath": {"type": "string", "pattern": "^review/[0-9]{6}-[0-9]+\\.png$"}
+  },
+  "items": {
+    "type": "object",
+    "required": ["page", "images", "reviewImages", "issues", "reviewLevel", "reviewReasons", "bodyDigest", "assetDigests"],
+    "properties": {
+      "page": {"type": "integer", "minimum": 1},
+      "images": {
+        "type": "array", "uniqueItems": true,
+        "items": {"type": "string", "pattern": "^images/[0-9]{6}-[0-9]+\\.png$"}
+      },
+      "reviewImages": {
+        "type": "array", "uniqueItems": true,
+        "items": {"$ref": "#/$defs/reviewPath"}
+      },
+      "figureSource": {"$ref": "#/$defs/reviewPath"},
+      "issues": {"$ref": "#/$defs/codes"},
+      "reviewReasons": {"$ref": "#/$defs/codes"},
+      "reviewLevel": {"enum": ["ok", "info", "check", "required"]},
+      "bodyDigest": {"$ref": "#/$defs/digest"},
+      "assetDigests": {"type": "object", "additionalProperties": {"$ref": "#/$defs/digest"}},
+      "size": {
+        "type": "array", "minItems": 2, "maxItems": 2,
+        "items": {"type": "integer", "minimum": 1}
+      },
+      "regions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "box": {
+              "type": "array", "minItems": 4, "maxItems": 4,
+              "items": {"type": "integer", "minimum": 0}
+            }
+          }
+        }
+      }
+    }
+  }
+}

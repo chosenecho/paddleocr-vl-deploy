@@ -27,9 +27,9 @@ if ! test -d "$base/models/$rev"; then
  chmod -R a+rX "$base/models/$rev.new"
  mv "$base/models/$rev.new" "$base/models/$rev"
 fi
-cp -r amd_server deploy/amd "$target/"
+cp -r amd_server deploy/amd schemas "$target/"
 mkdir "$target/docs"
-cp docs/BOOK_API.md "$target/docs/"
+cp docs/BOOK_API.md docs/BOOK_ARTIFACT.md "$target/docs/"
 chmod -R a+rX "$target"
 if [ -s owner.json ] && ! test -e "$conf/owners.json";then
  install -m 640 -g paddleocr owner.json "$conf/owners.json"

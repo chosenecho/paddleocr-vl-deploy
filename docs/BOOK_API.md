@@ -98,7 +98,9 @@ Content-Length: 0
 
 ## 成果格式
 
-ZIP 根目录包含 document.md、pages.json、quality.md。正文以 `<!-- page 1 -->` 等物理页标记分隔，页码从 1 连续递增。pages.json 是对应页数组，含 page、issues、images、reviewImages 和区域记录。images/ 放正文素材，review/ 放核对原图，按需出现。保留相对路径。解压时拒绝绝对路径、目录穿越和重复条目。工作台提供的分页文件和 JSONL 属于本地衍生结果，不属于服务端 ZIP 契约。
+新 ZIP 根目录包含 manifest.json、document.md、pages.json、quality.md。详见 [Book Artifact v1](BOOK_ARTIFACT.md)。HTTP 协议仍为 book-v1。manifest.json 的 format 为 book，version 为 1.0，source.sha256 对应上传字节。请先升级客户端再升级服务端，旧客户端会拒绝新增文件。新版客户端仍可读取没有 manifest.json 的历史结果。
+
+正文以 `<!-- page 1 -->` 等物理页标记分隔，页码从 1 连续递增。pages.json 是对应页数组。images/ 放正文素材，review/ 放核对原图，按需出现。保留相对路径。解压时拒绝绝对路径、目录穿越和重复条目。工作台提供的分页文件和 JSONL 属于本地衍生结果，不属于服务端 ZIP 契约。
 
 ## AMD 运行状态
 

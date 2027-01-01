@@ -1,8 +1,11 @@
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from zipfile import ZipFile
+
+from jsonschema import Draft202012Validator
 
 from amd_m2 import samples
 from amd_server.document import pages, regions, recognize
@@ -45,6 +48,25 @@ class DocumentTest(unittest.TestCase):
         verify(self.out, 25)
         with ZipFile(self.out) as z:
             lines = json.loads(z.read("pages.json"))
+            info = json.loads(z.read("manifest.json"))
+            schemas = Path(__file__).resolve().parents[1] / "schemas"
+            for name, data in (("manifest", info), ("pages", lines)):
+                schema = json.loads((schemas / f"{name}.v1.schema.json").read_bytes())
+                Draft202012Validator.check_schema(schema)
+                Draft202012Validator(schema).validate(data)
+            self.assertEqual(
+                (info["format"], info["version"], info["pageCount"]),
+                ("book", "1.0", 25),
+            )
+            self.assertEqual(info["source"]["filename"], "book.pdf")
+            self.assertEqual(
+                info["source"]["sha256"],
+                hashlib.sha256((self.root / "book.pdf").read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                info["quality"]["reviewPages"],
+                sum(r["reviewLevel"] in ("check", "required") for r in lines),
+            )
             self.assertEqual(
                 [row["page"] for row in lines if "blank" in row["issues"]], [5, 13, 20]
             )
@@ -52,6 +74,28 @@ class DocumentTest(unittest.TestCase):
             doc = z.read("document.md").decode()
             self.assertLess(doc.index("region 1"), doc.index("images/"))
             self.assertLess(doc.index("images/"), doc.index("region 2"))
+
+    def test_legacy_and_invalid_manifest(self):
+        publish([(1, ("text", {}, []))], 1, self.out)
+        with ZipFile(self.out) as z:
+            files = {name: z.read(name) for name in z.namelist()}
+        info = json.loads(files.pop("manifest.json"))
+        for change in (
+            None,
+            {"pageCount": 2},
+            {"version": "2.0"},
+            {"quality": {"reviewPages": 1}},
+        ):
+            with ZipFile(self.out, "w") as z:
+                for name, data in files.items():
+                    z.writestr(name, data)
+                if change:
+                    z.writestr("manifest.json", json.dumps(info | change))
+            if change:
+                with self.assertRaises(ValueError):
+                    verify(self.out, 1)
+            else:
+                verify(self.out, 1)
 
     def test_no_incomplete_results(self):
         self.out.write_bytes(b"prior")

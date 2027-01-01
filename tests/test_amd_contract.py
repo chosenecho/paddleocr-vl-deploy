@@ -68,6 +68,13 @@ class BookContract(unittest.TestCase):
         }
         expected.update({"docs/BOOK_API.md", "amd_server/requirements.txt"})
         expected.update(
+            {
+                "docs/BOOK_ARTIFACT.md",
+                "schemas/manifest.v1.schema.json",
+                "schemas/pages.v1.schema.json",
+            }
+        )
+        expected.update(
             "deploy/amd/" + p
             for p in (
                 "install.sh",

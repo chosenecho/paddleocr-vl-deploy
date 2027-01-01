@@ -19,6 +19,9 @@ def package(target):
         *ROOT.glob("amd_server/*.py"),
         ROOT / "amd_server/requirements.txt",
         ROOT / "docs/BOOK_API.md",
+        ROOT / "docs/BOOK_ARTIFACT.md",
+        ROOT / "schemas/manifest.v1.schema.json",
+        ROOT / "schemas/pages.v1.schema.json",
         *(
             ROOT / "deploy/amd" / name
             for name in (

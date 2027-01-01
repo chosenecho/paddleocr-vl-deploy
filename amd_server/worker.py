@@ -56,7 +56,9 @@ def finish(row, records):
     root = directory(row["id"])
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         candidate = Path(tmp) / "checked.zip"
-        reviews = publish(records, row["pages"], candidate)
+        reviews = publish(
+            records, row["pages"], candidate, source={"sha256": row["digest"]}
+        )
         with candidate.open("rb+") as f:
             checksum = hashlib.file_digest(f, "sha256").hexdigest()
             os.fsync(f.fileno())

@@ -261,6 +261,51 @@ def check_regions(record):
         raise PageError(n, "missing_asset")
 
 
+def artifact_manifest(rows, source):
+    info = {
+        "format": "book",
+        "version": "1.0",
+        "pageCount": len(rows),
+        "generator": {"model": "PaddleOCR-VL-1.8"},
+        "quality": {"reviewPages": sum(map(needs_review, rows))},
+    }
+    if source is not None:
+        info["source"] = source
+    return info
+
+
+def check_manifest(info, rows):
+    required = {
+        "reviewLevel",
+        "reviewReasons",
+        "reviewImages",
+        "assetDigests",
+        "bodyDigest",
+    }
+    if any(not required <= row.keys() for row in rows):
+        raise ValueError("Incomplete v1 page")
+    if (
+        not isinstance(info, dict)
+        or info.get("format") != "book"
+        or not isinstance(info.get("version"), str)
+        or not re.fullmatch(r"1\.[0-9]+", info["version"])
+        or type(info.get("pageCount")) is not int
+        or info["pageCount"] != len(rows)
+        or not isinstance(info.get("generator"), dict)
+        or not isinstance(info["generator"].get("model"), str)
+        or not info["generator"]["model"]
+        or not isinstance(info.get("quality"), dict)
+        or type(info["quality"].get("reviewPages")) is not int
+        or info["quality"]["reviewPages"] != sum(map(needs_review, rows))
+    ):
+        raise ValueError("Invalid book manifest")
+    if "source" in info:
+        source = info["source"]
+        sha = source.get("sha256") if isinstance(source, dict) else None
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise ValueError("Invalid source digest")
+
+
 def verify(path, count):
     with ZipFile(path) as z:
         if z.testzip() or len(set(z.namelist())) != len(z.namelist()):
@@ -282,7 +327,7 @@ def verify(path, count):
         if z.read("quality.md").decode() != expected:
             raise ValueError("Quality report mismatch")
         parts = re.split(r"<!-- page (\d+) -->", text)
-        if parts[1::2] != [str(i) for i in range(1, count + 1)]:
+        if parts[0].strip() or parts[1::2] != [str(i) for i in range(1, count + 1)]:
             raise ValueError("Invalid Markdown page order")
         if any("reviewLevel" in r for r in manifest):
             expected_rows = [dict(r) for r in manifest]
@@ -291,6 +336,9 @@ def verify(path, count):
                 raise ValueError("Inconsistent review classification")
         entries = set(z.namelist())
         expected_files = {"document.md", "quality.md", "pages.json"}
+        if "manifest.json" in entries:
+            check_manifest(json.loads(z.read("manifest.json")), manifest)
+            expected_files.add("manifest.json")
         for record, section in zip(manifest, parts[2::2], strict=True):
             check_regions(record)
             n = record["page"]
@@ -328,7 +376,7 @@ def verify(path, count):
             raise ValueError("Unlisted archive entry")
 
 
-def publish(records, count, path):
+def publish(records, count, path, *, source=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
@@ -352,6 +400,11 @@ def publish(records, count, path):
                     record[field].append(name)
                     z.writestr(name, data, compress_type=ZIP_STORED)
                 check_regions(record)
+                if "assetDigests" not in record:
+                    record["assetDigests"] = {
+                        name: hashlib.sha256(data).hexdigest()
+                        for name, data in assets.items()
+                    }
                 if (
                     "recognizedDigest" in record
                     and hashlib.sha256(text.encode()).hexdigest()
@@ -375,9 +428,11 @@ def publish(records, count, path):
                     body.write(f"<!-- page {n} -->\n\n{content}\n\n".encode())
             z.writestr("quality.md", report(manifest))
             z.writestr("pages.json", json.dumps(manifest, ensure_ascii=False))
+            info = artifact_manifest(manifest, source)
+            z.writestr("manifest.json", json.dumps(info, ensure_ascii=False))
         verify(target, count)
         os.replace(target, path)
-        return sum(bool(set(r["issues"]) - {"blank"}) for r in manifest)
+        return info["quality"]["reviewPages"]
 
 
 def build(engine, source, target):
@@ -397,7 +452,14 @@ def build(engine, source, target):
             )
             yield page.number, result
 
-    publish(records(), count, target)
+    with open(source, "rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    publish(
+        records(),
+        count,
+        target,
+        source={"sha256": digest, "filename": Path(source).name},
+    )
 
 
 if __name__ == "__main__":
