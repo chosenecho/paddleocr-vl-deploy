@@ -4,9 +4,13 @@
 
 正式服务使用 [M8 运维手册](../docs/AMD_OPERATIONS.md)。下文命令用于隔离开发验证。
 
-在 RX 7800 XT 的 WSL2 Ubuntu 中使用隔离的 Python 3.12 环境。需要 ROCm 版 PyTorch，禁止使用 CPU 轮子替代。安装匹配驱动的 torch、torchvision 后，安装 requirements.txt。准备本地 PaddleOCR-VL-1.8 权重和配套处理器文件。以下从项目根目录运行。
+在 RX 7800 XT 的 WSL2 Ubuntu 中使用独立开发环境。以下从项目根目录运行。先同步公共推理依赖，再通过 uv 安装与本机驱动匹配的 ROCm 轮子。不要使用 cuda 组，也不要在生产虚拟环境上运行 uv sync。后续同步保留 --inexact，避免删除设备专用包。
 
 ```bash
+uv sync --locked --inexact --no-dev --group inference
+source .venv/bin/activate
+uv pip install "$ROCM_TORCH_WHL" "$ROCM_TORCHVISION_WHL" "$ROCM_TRITON_WHL"
+uv pip check
 export MODEL=/path/to/PaddleOCR-VL-1.8
 python -m amd_server.engine "$MODEL" sample.png page.pdf --out output/run01
 PYTHONPATH=. python tests/amd_m1.py "$MODEL" output/m1-run01

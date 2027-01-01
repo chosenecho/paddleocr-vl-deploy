@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+command -v uv >/dev/null || { echo "Install uv in the WSL deployment PATH first" >&2; exit 1; }
 base=/opt/paddleocr-server
 data=/var/lib/paddleocr-server
 conf=/etc/paddleocr-server
@@ -28,6 +29,7 @@ if ! test -d "$base/models/$rev"; then
  mv "$base/models/$rev.new" "$base/models/$rev"
 fi
 cp -r amd_server deploy/amd schemas "$target/"
+cp pyproject.toml uv.lock .python-version "$target/"
 mkdir "$target/docs"
 cp docs/BOOK_API.md docs/BOOK_ARTIFACT.md "$target/docs/"
 chmod -R a+rX "$target"
@@ -85,8 +87,32 @@ EOF
 done
 cd "$target"
 runuser -u paddleocr -- "$base/runtime/bin/python" -c 'import torch,transformers,cv2,uvicorn,amd_server.scheduler;print(torch.__version__,transformers.__version__)'
-"$base/runtime/bin/python" -m pip freeze --local >requirements.lock
-if test -f amd/requirements.lock; then diff --strip-trailing-cr -u amd/requirements.lock requirements.lock; fi
+py="$base/runtime/bin/python"
+site=$("$py" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+uv pip freeze --python "$py" --path "$site" --exclude pip >requirements.lock
+# uv normalizes distribution names and omits local wheel hashes from freeze.
+"$py" - <<'PY'
+import importlib.metadata as md
+import json, re
+from pathlib import Path
+
+def entries(path):
+    for line in Path(path).read_text().splitlines():
+        name, spec = re.split(r"(?===| @ )", line, maxsplit=1)
+        yield re.sub(r"[-_.]+", "-", name).lower(), spec
+
+expected = dict(entries("amd/requirements.lock"))
+actual = dict(entries("requirements.lock"))
+for name, spec in expected.items():
+    if "#sha256=" in spec:
+        url, digest = spec.split("#sha256=")
+        meta = json.loads(md.distribution(name).read_text("direct_url.json"))
+        if meta["archive_info"]["hashes"]["sha256"] != digest:
+            raise SystemExit(f"ROCm wheel hash mismatch: {name}")
+        expected[name] = url
+if expected != actual:
+    raise SystemExit(f"Runtime mismatch: {expected.items() ^ actual.items()}")
+PY
 systemctl daemon-reload
 systemctl enable paddleocr-{api,worker}
 bash amd/switch.sh "$version"

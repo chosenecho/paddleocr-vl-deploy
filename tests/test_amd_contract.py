@@ -66,7 +66,7 @@ class BookContract(unittest.TestCase):
         expected = {
             p.relative_to(ROOT).as_posix() for p in (ROOT / "amd_server").glob("*.py")
         }
-        expected.update({"docs/BOOK_API.md", "amd_server/requirements.txt"})
+        expected.update({"docs/BOOK_API.md", "pyproject.toml", "uv.lock", ".python-version"})
         expected.update(
             {
                 "docs/BOOK_ARTIFACT.md",

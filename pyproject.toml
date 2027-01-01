@@ -1,0 +1,30 @@
+[project]
+name = "paddleocr-vl-deploy"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi==0.142.2",
+    "httpx==0.28.1",
+    "numpy==2.5.3",
+    "opencv-python-headless==4.11.0.86",
+    "pillow==11.3.0",
+    "pymupdf==1.26.7",
+    "uvicorn==0.54.0",
+]
+
+[dependency-groups]
+dev = ["jsonschema>=4.18,<5"]
+modal = ["modal==1.7.1"]
+inference = ["transformers==5.18.0"]
+cuda = [
+    {include-group = "inference"},
+    "torch==2.9.1 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torchvision==0.24.1 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+url = "https://pypi.org/simple"
+default = true

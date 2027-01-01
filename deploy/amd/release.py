@@ -17,7 +17,9 @@ ROOT = Path(__file__).resolve().parents[2]
 def package(target):
     include = [
         *ROOT.glob("amd_server/*.py"),
-        ROOT / "amd_server/requirements.txt",
+        ROOT / "pyproject.toml",
+        ROOT / "uv.lock",
+        ROOT / ".python-version",
         ROOT / "docs/BOOK_API.md",
         ROOT / "docs/BOOK_ARTIFACT.md",
         ROOT / "schemas/manifest.v1.schema.json",

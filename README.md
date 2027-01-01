@@ -27,6 +27,17 @@
 
 [MIT License](LICENSE) 适用于本项目代码。基础模型和依赖遵循各自许可。
 
+## Python 环境
+
+使用 uv 0.11.14，Python 版本由 `.python-version` 指定。依赖由 `pyproject.toml` 和 `uv.lock` 管理。默认环境支持 CPU 测试，无需下载 PyTorch。
+
+~~~shell
+uv sync --locked
+uv run --locked python -m unittest discover -s tests -v
+~~~
+
+修改依赖用 `uv add`、`uv add --dev` 或 `uv add --group 组名`，同步提交锁文件。modal 组用于本地调用，cuda 组用于 Modal Linux 镜像。AMD 环境见 [隔离开发说明](amd_server/README.md)。
+
 ## 提交前检查
 
 在仓库根目录运行以下命令。需要 Git、Python 3.11+ 和 uv 0.11.14。首次运行需要下载 Python 3.12 和依赖。
@@ -46,8 +57,8 @@ python tools/check.py
 已登录 Modal 的环境中，在仓库根目录运行以下命令。第一条会创建或更新当前工作区的同名应用，第二条只调用已部署的函数。构建和 GPU 调用可能产生费用。
 
 ~~~powershell
-uvx --from modal==1.7.1 modal deploy deploy/modal_ocr.py
-uv run --with modal==1.7.1 --with pymupdf==1.26.7 deploy/modal_smoke.py
+uv run --locked --group modal modal deploy deploy/modal_ocr.py
+uv run --locked --group modal python deploy/modal_smoke.py
 ~~~
 
 [部署入口](deploy/modal_ocr.py) 使用单个 NVIDIA L4 容器，空闲缩容窗口设为 10 秒。私有应用 `paddleocr-vl-book-test` 的 `recognize` 函数接收文件字节和 MIME 类型，在容器内通过 FastAPI TestClient 调用任务接口，返回 ZIP、任务状态、设备信息及两段耗时（秒）。单次调用时限为 2 小时。同一容器复用模型。原件和数据库使用临时目录，调用结束后清理。没有对外 HTTP 地址，现有扫描客户端仍连接原服务。

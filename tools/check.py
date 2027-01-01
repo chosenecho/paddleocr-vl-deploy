@@ -132,9 +132,7 @@ def main():
 
 def verify(dest):
     py = dest / (".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python")
-    version = os.getenv("UV_PYTHON", "3.12.13")
-    run("uv", "venv", "--python", version)
-    run("uv", "pip", "install", "--python", py, "-r", "requirements-dev.txt")
+    run("uv", "sync", "--locked")
     run("uv", "pip", "check", "--python", py)
     if os.name == "posix":
         for script in sorted(Path("deploy/amd").glob("*.sh")):

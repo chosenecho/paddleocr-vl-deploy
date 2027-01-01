@@ -1,8 +1,0 @@
-fastapi>=0.115
-httpx>=0.27
-jsonschema>=4.18,<5
-Pillow>=10
-uvicorn
-PyMuPDF>=1.26.7
-numpy>=2
-opencv-python-headless>=4.10

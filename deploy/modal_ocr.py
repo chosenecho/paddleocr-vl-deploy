@@ -23,8 +23,9 @@ def fetch_model():
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .uv_pip_install("torch==2.9.1", "torchvision==0.24.1")
-    .pip_install_from_requirements(str(ROOT / "amd_server/requirements.txt"))
+    .uv_sync(
+        str(ROOT), groups=["cuda"], extra_options="--no-dev", uv_version="0.11.14"
+    )
     .run_function(fetch_model, timeout=1200)
     .env({"HF_HUB_OFFLINE": "1"})
     .add_local_dir(
