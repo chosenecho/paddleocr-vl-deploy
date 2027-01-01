@@ -10,7 +10,7 @@ import time
 from . import service as s
 from .quality import PageResult
 
-FORMAT = 3
+FORMAT = 14
 
 
 def digest(data):
@@ -50,7 +50,15 @@ def save(row, n, result):
                 (row["id"], n, time.time(), row["id"], row["attempt"]),
             ).rowcount:
                 raise InterruptedError
-            os.replace(folder, dest)
+            # A Windows indexer can briefly hold a newly written checkpoint.
+            for attempt in range(5):
+                try:
+                    os.replace(folder, dest)
+                    break
+                except PermissionError as exc:
+                    if getattr(exc, "winerror", None) not in (5, 32) or attempt == 4:
+                        raise
+                    time.sleep(0.02 * 2**attempt)
             c.execute(
                 "insert or replace into checkpoint values(?,?,?,?)",
                 (row["id"], n, suffix, digest(data)),
@@ -64,10 +72,13 @@ def load(row, n):
         ).fetchone()
     if entry is None:
         return None
-    folder = s.directory(row["id"]) / entry["folder"]
+    return read_page(s.directory(row["id"]) / entry["folder"], n, entry["digest"])
+
+
+def read_page(folder, n, expected_digest):
     try:
         data = (folder / "page.json").read_bytes()
-        if digest(data) != entry["digest"]:
+        if digest(data) != expected_digest:
             return None
         record = json.loads(data)
         if (
@@ -79,6 +90,10 @@ def load(row, n):
         hashes = record["images"]
         images = {}
         for name, expected in hashes.items():
+            if not isinstance(name, str) or not name.startswith(
+                (f"images/{n:06d}-", f"review/{n:06d}-")
+            ):
+                return None
             data = (folder / asset_name(name)).read_bytes()
             if digest(data) != expected:
                 return None
@@ -86,6 +101,53 @@ def load(row, n):
         return PageResult(record["text"], images, record["issues"], record["evidence"])
     except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+class PageCache:
+    """Mirror checked pages only. SQLite and the source stay on local disk."""
+
+    def __init__(self, root, commit):
+        from threading import Lock
+
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.commit = commit
+        self.lock = Lock()
+        self.last_commit = None
+        self.reused = 0
+
+    def restore(self, n):
+        folder = self.root / str(n)
+        try:
+            checksum = (folder / "sha256").read_text(encoding="ascii")
+        except (FileNotFoundError, UnicodeError):
+            return None
+        result = read_page(folder, n, checksum)
+        if result is not None and not {
+            "text_incomplete",
+            "coverage_short",
+        }.intersection(result.issues):
+            with self.lock:
+                self.reused += 1
+            return result
+        return None
+
+    def mirror(self, row, n):
+        with s.db() as c:
+            entry = c.execute(
+                "select folder,digest from checkpoint where task=? and page=?",
+                (row["id"], n),
+            ).fetchone()
+        with self.lock:
+            dest = self.root / str(n)
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.copytree(s.directory(row["id"]) / entry["folder"], dest)
+            # A partial copy has no completion marker and will be recomputed.
+            (dest / "sha256").write_text(entry["digest"], encoding="ascii")
+            if self.last_commit is None or time.monotonic() - self.last_commit >= 30:
+                self.commit()
+                self.last_commit = time.monotonic()
 
 
 def lock_result(file, *, exclusive=False):

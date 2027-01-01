@@ -57,9 +57,9 @@ M7 的交付规则见[服务端 PRD](../docs/SERVER.md)，原始样本见[质量
 
 解压后从 `document.md` 开始阅读。建议使用支持管道表格、换行及 `\(...\)` 行内数学的阅读器。图片使用相对路径，保留 `images/` 和 `review/` 目录。离线查看疑点时按以下顺序核查。
 
-1. `quality.md` 按物理页列出原因、范围和复核图。空白页保留页位。单页仅有 `blank` 时不计入 `reviewPages`，其余问题按页去重。旧任务的新增字段可以为 null。失败发生在整书阶段时 `failedPage` 可能为空。
+1. `quality.md` 按物理页列出原因、范围和复核图。空白页保留页位。仅 required 和 check 计入 reviewPages，按页去重。info 和 ok 保留在 pages.json 中。旧任务的新增字段可以为 null。失败发生在整书阶段时 `failedPage` 可能为空。
 2. `pages.json` 的 `size` 为渲染宽高，`regions[].box` 为以左上角为原点的像素区间，依次为左、上、右、下，右下边界不含。每个区域记录类型、依据及去向。`visualChecks` 对照原生图框和独立连通域，`background` 记录连续无有效笔画的区域。`printedPage`、`margins`、`sideText` 仅在有相应证据时出现。
-3. `table_cell` 表示该格留空且存在浅痕，行列从 1 起算，包含表头。`table_image` 表示整表以图交付。`figure_reference` 提示附近没有确认的图题与图像组合，远距离引用也会触发。`vertical_review` 提醒核对圈点或旁注。`margin_review` 表示页角存在成组短行，请核对馆藏标记和标题的边界。仅有配套裁图不代表该页存在问题。
+3. `table_cell` 表示该格留空且存在浅痕，行列从 1 起算，包含表头。`table_image` 表示整表以图交付。普通图号引用不触发复核。发现图题线索时附完整原页并记录 `figure_source`，已有独立插图也保留原页。`vertical_review` 提醒核对圈点或旁注。`margin_review` 表示页角存在成组短行，请核对馆藏标记和标题的边界。仅有配套裁图不代表该页存在问题。
 
 在运行真实模型的 WSL 环境中，使用新的临时目录和至少两页的 PDF。下面的脚本会在提交第一页检查点后终止自己的 worker，重启 API 和 worker，再中断一次下载并校验重新领取的结果。端口 18961 需空闲。请妥善保管下载的 ZIP。
 

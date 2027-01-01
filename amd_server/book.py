@@ -10,7 +10,7 @@ import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 from PIL import Image
 
-from .document import pages, recognize
+from .document import IncompleteText, coverage_short, pages, recognize
 from .layout import layout
 from .quality import (
     PageResult,
@@ -19,7 +19,10 @@ from .quality import (
     read_grid,
     reconcile,
     report,
-    CITE,
+    classify,
+    needs_review,
+    CAPTION,
+    FIGURE,
 )
 
 
@@ -31,7 +34,7 @@ def covers(box, target):
     ) * (d - t)
 
 
-def process_page(engine, page):
+def process_page(engine, page, *, allow_partial=False):
     n = page.number
     assets = {}
     blocks = []
@@ -54,8 +57,8 @@ def process_page(engine, page):
         flags = []
         if reg.kind == "table":
             uncertain = []
-            content = read_grid(engine, page, reg.grid, uncertain)
             info["grid"] = [len(v) - 1 for v in reg.grid]
+            content = read_grid(engine, page, reg.grid, uncertain)
             if content is not None:
                 info.update(action="table", review=store(crop, "review"))
                 if uncertain:
@@ -67,20 +70,37 @@ def process_page(engine, page):
             content = None
         else:
             try:
-                content, flags = recognize(engine, crop)
-            except ValueError as exc:
-                raise PageError(n, "text_incomplete") from exc
+                expected = page.expected_chars(reg.box)
+                content, flags = recognize(engine, crop, expected=expected)
+                if expected >= 100:
+                    info["expectedChars"] = expected
+                    if coverage_short(content, expected):
+                        flags.append("coverage_short")
+                if "text_incomplete" in flags and not allow_partial:
+                    raise PageError(n, "text_incomplete")
+            except IncompleteText as exc:
+                if not allow_partial:
+                    raise PageError(n, "text_incomplete") from exc
+                content = ""
             if not content.strip():
-                raise PageError(n, "empty_text")
+                if not allow_partial:
+                    raise PageError(n, "empty_text")
+                name = store(crop, "review")
+                info.update(action="review", review=name, issues=["text_incomplete"])
+                issues.add("text_incomplete")
+                blocks.append(f"[此处文字识别不完整 · 查看原图]({name})")
+                continue
             content = normalize(content)
             info["action"] = "text"
+            if reg.kind == "sidebar":
+                flags.append("sidebar_review")
+                content = "> 旁注 · " + content.replace("\n", "\n> ")
             if reg.kind == "vertical":
                 flags.append("vertical_review")
-            references = list(dict.fromkeys(CITE.findall(content)))
-            if references:
-                info["references"] = references
-            if flags or references:
+            if flags:
                 info["review"] = store(crop, "review")
+                if "text_incomplete" in flags or "coverage_short" in flags:
+                    content += f"\n\n[此处文字可能不完整 · 查看原图]({info['review']})"
         if content is None:
             name = store(crop, "images")
             info.update(action="image", image=name)
@@ -88,7 +108,19 @@ def process_page(engine, page):
         if flags:
             issues.update(flags)
             info["issues"] = flags
-        blocks.append(content)
+        if (
+            reg.basis == "wrap_continuation"
+            and i > 1
+            and regions[-2]["action"] == "text"
+        ):
+            # A crop boundary is a soft line break, not a new paragraph.
+            blocks[-1] += "\n" + content
+        else:
+            blocks.append(content)
+    if blocks and all(r["kind"] == "figure" for r in regions):
+        issues.add("image_only")
+        for r in regions:
+            r.setdefault("issues", []).append("image_only")
     if "marginBox" in evidence and any(r["kind"] == "text" for r in regions):
         box = evidence["marginBox"]
         issues.add("margin_review")
@@ -140,7 +172,14 @@ def process_page(engine, page):
             action="blank",
         )
         lo, hi = page.image.convert("L").getextrema()
-        if hi - lo >= 3 or hi < 128:
+        if evidence.get("scanNoise"):
+            issues.add("scan_noise")
+            region.update(
+                action="review",
+                review=store(page.image, "review"),
+                issues=["scan_noise"],
+            )
+        elif hi - lo >= 3 or hi < 128:
             issues.add("uncertain_background")
             region.update(
                 action="review",
@@ -150,6 +189,27 @@ def process_page(engine, page):
         else:
             issues.add("blank")
         regions.append(region)
+    body = "\n\n".join(blocks)
+    caption = page.captions or CAPTION.search(body)
+    if caption or (not counts["images"] and re.search(FIGURE, body, re.I)):
+        # One successful crop says nothing about other diagrams on this page.
+        name = next((r["review"] for r in regions if r["kind"] == "visual"), None)
+        if name is None:
+            name = store(page.image, "review")
+            regions.append(
+                dict(
+                    id=len(regions) + 1,
+                    kind="source",
+                    basis="caption" if caption else "reference",
+                    box=[0, 0, *page.image.size],
+                    action="review",
+                    review=name,
+                )
+            )
+            label = "查看图题所在原页" if caption else "查看图号所在原页"
+            blocks.append(f"[{label}]({name})")
+        issues.add("figure_source")
+        evidence["figureSource"] = name
     if not blocks and assets:
         blocks.extend(f"[原页复核]({name})" for name in assets)
     evidence["assetDigests"] = {
@@ -224,6 +284,11 @@ def verify(path, count):
         parts = re.split(r"<!-- page (\d+) -->", text)
         if parts[1::2] != [str(i) for i in range(1, count + 1)]:
             raise ValueError("Invalid Markdown page order")
+        if any("reviewLevel" in r for r in manifest):
+            expected_rows = [dict(r) for r in manifest]
+            classify(expected_rows)
+            if expected_rows != manifest:
+                raise ValueError("Inconsistent review classification")
         entries = set(z.namelist())
         expected_files = {"document.md", "quality.md", "pages.json"}
         for record, section in zip(manifest, parts[2::2], strict=True):
@@ -235,6 +300,11 @@ def verify(path, count):
                 != record["bodyDigest"]
             ):
                 raise PageError(n, "body_mismatch")
+            if "figureSource" in record and (
+                record["figureSource"] not in record["reviewImages"]
+                or f"({record['figureSource']})" not in section
+            ):
+                raise PageError(n, "missing_figure_source")
             refs = re.findall(r"!\[[^\]]*\]\(([^)]*)\)", section)
             if refs != record["images"] or re.search(r"<img\b", section, re.I):
                 raise PageError(n, "unresolved_image")
@@ -291,6 +361,7 @@ def publish(records, count, path):
                 manifest.append(record)
                 bodies.append(text)
             reconcile(manifest, bodies)
+            classify(manifest)
             with z.open("document.md", "w") as body:
                 for n, content in enumerate(bodies, 1):
                     for region in manifest[n - 1].get("regions", []):
@@ -319,7 +390,7 @@ def build(engine, source, target):
 
     def records():
         for page in pages(source):
-            result = process_page(engine, page)
+            result = process_page(engine, page, allow_partial=count > 1)
             print(
                 f"page={page.number} images={len(result[1])} issues={result[2]}",
                 flush=True,

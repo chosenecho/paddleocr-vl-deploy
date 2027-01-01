@@ -1,6 +1,6 @@
 """Layout evidence in rendered coordinates. Never modify the source pixels."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import cv2
 import numpy as np
 
@@ -85,6 +85,18 @@ def paired_diagrams(mask, horizontal, vertical_lines):
             yield Region("figure", (left, top, right, bottom), "paired_diagrams")
 
 
+def axis_padding(side, limit):
+    """Look outward from the plot. Do not erase prose across a gutter."""
+    if not side[:, limit:].any():
+        return min(limit, side.shape[1])
+    gaps = runs(~side[:, :limit].any(0))
+    if gaps:
+        start, end = max(gaps, key=lambda gap: gap[1] - gap[0])
+        if end - start >= 6:
+            return (start + end) // 2
+    return limit
+
+
 def grid_regions(mask):
     h, w = mask.shape
 
@@ -141,8 +153,15 @@ def grid_regions(mask):
             if t < max(6, h // 100) and d < max(24, h // 36):
                 bottom = min(h, bottom + d + 3)
             break
-        left = max(0, x - w // 9)
-        right = min(w, x + a + w // 12)
+        band = mask[top:bottom]
+        left = x - axis_padding(band[:, :x][:, ::-1], w // 9)
+        right = x + a + axis_padding(band[:, x + a :], w // 12)
+        # A lone L-shaped border is weak evidence if cropping cuts through ink.
+        if len(xs) == len(ys) == 1 and any(
+            band[:, edge - 1 : edge + 1].all(1).sum() >= 5
+            for edge in (left, right) if 0 < edge < w
+        ):
+            continue
         yield Region("figure", (left, top, right, bottom), "axes")
     yield from sorted(paired, key=lambda r: r.box[0])
 
@@ -174,15 +193,210 @@ def pictures(image, mask):
         )
 
 
+def compact_diagrams(mask):
+    """Keep short flow charts with connected branches and disconnected labels."""
+    h, w = mask.shape
+    if min(h, w) < 400:
+        return
+    gaps = runs(mask.sum(1) <= 3)
+    for x, y, a, b, pixels in cv2.connectedComponentsWithStats(mask.astype("uint8"))[2][
+        1:
+    ].tolist():
+        if not (
+            0.24 * w < a < 0.85 * w
+            and 0.035 * h < b < 0.055 * h
+            and pixels > 2 * (a + b)
+        ):
+            continue
+        core = mask[y + b // 6 : y + b - b // 6, x + a // 6 : x + a - a // 6]
+        if core.mean() < 0.015 or (core.sum(1) > a * 0.1).sum() < 2:
+            continue
+        top = max([0] + [v for t, v in gaps if v <= y and v - t >= 0.011 * h])
+        bottom = min([h] + [t for t, v in gaps if t >= y + b and v - t >= 0.011 * h])
+        if (
+            bottom - top < 0.16 * h
+            and not mask[top:bottom, : max(0, x - w // 8)].any()
+            and not mask[top:bottom, x + a + w // 8 :].any()
+        ):
+            yield Region("figure", (0, top, w, bottom), "flow_diagram")
+
+
+def diagram_boxes(mask, checks, captions, grouped, tiles, lines):
+    """Bound connected charts by whitespace in the body column, excluding captions."""
+    h, w = mask.shape
+    result = list(grouped)
+    # Large scans already discarded by group_figures are page backgrounds.
+    tiles = [
+        rect
+        for rect in tiles
+        if rect in grouped or (rect[2] - rect[0]) * (rect[3] - rect[1]) <= 0.45 * w * h
+    ]
+    for x, y, u, v in checks:
+        # Ignore marginal notes only across a continuous clean gutter.
+        gaps = runs(~mask[max(0, y - h // 10) : min(h, v + h // 10)].any(0))
+        left = max(
+            [0]
+            + [
+                (a + b) // 2
+                for a, b in gaps
+                if b - a > w * 0.012 and b <= x and (a + b) // 2 < w * 0.32
+            ]
+        )
+        right = min(
+            [w] + [a for a, b in gaps if b - a > w * 0.012 and a >= u and a > w * 0.87]
+        )
+        stripe = mask[:, left:right]
+        spaces = [(a, b) for a, b in runs(stripe.sum(1) < 3) if b - a >= h * 0.012]
+        above = [(a, b) for a, b in spaces if y - h * 0.065 <= b <= y + h * 0.005]
+        if not above:
+            continue
+        a, b = above[-1]
+        top = min(y, (a + b) // 2)
+        ends = [(c, d) for c, d in spaces if v - h * 0.004 <= c and d <= v + h * 0.12]
+        known = [
+            (c, d) for c, d in ends if any(abs(d - t) < h * 0.009 for t, _ in captions)
+        ]
+        if known:
+            c, d = known[0]
+        else:
+            # Scanned captions sometimes have no text layer. Require a PDF
+            # tile or preceding caption, plus a centered line below the plot.
+            if not (
+                any(overlap((x, y, u, v), tile) > 0.45 for tile in tiles)
+                or any(0 < y - end < h * 0.06 for _, end in captions)
+            ):
+                continue
+            choices = []
+            for c, d in ends:
+                stop = next((i for i, j in spaces if i > d), h)
+                cols = np.flatnonzero(stripe[d:stop].any(0))
+                if (
+                    h * 0.009 < stop - d < h * 0.024
+                    and len(cols)
+                    and 0.11 * w < cols[-1] - cols[0] < 0.55 * w
+                    and abs(int(cols[0] + cols[-1]) + 2 * left - x - u) < 0.15 * w
+                ):
+                    choices.append((c, d))
+            if not choices:
+                continue
+            c, d = choices[-1]
+        bottom = max(v, (c + d) // 2)
+        if bottom - top > 0.46 * h or any(
+            l < right
+            and r > left
+            and r - l > 0.53 * w
+            and min(end, bottom) - max(t, top) > 0.6 * (end - t)
+            for l, t, r, end in lines
+        ):
+            continue
+        cols = np.flatnonzero(stripe[top:bottom].any(0))
+        if not len(cols):
+            continue
+        box = (
+            max(left, left + int(cols[0]) - 6),
+            top,
+            min(right, left + int(cols[-1]) + 7),
+            bottom,
+        )
+
+        # overlap() divides by the smaller rectangle. For tile safety the
+        # denominator must always be the tile, even if it encloses the crop.
+        def tile_fraction(tile):
+            lft, t, r, end = tile
+            return (
+                max(0, min(box[2], r) - max(box[0], lft))
+                * max(0, min(box[3], end) - max(box[1], t))
+                / ((r - lft) * (end - t))
+            )
+
+        if any(0 < tile_fraction(tile) < 0.98 for tile in tiles):
+            continue
+        old = [r for r in result if overlap(r, box) > 0.45]
+        if any(
+            any(overlap(r, tile) > 0.95 for r in old) and tile_fraction(tile) < 0.98
+            for tile in tiles
+        ):
+            continue
+        result = [r for r in result if r not in old] + [box]
+    return sorted(set(result), key=lambda r: r[1])
+
+
+def sparse_diagrams(page, mask):
+    """Look for disconnected networks between a whitespace band and a caption."""
+    h, w = mask.shape
+    if not page.text_boxes or min(w, h) < 400:
+        return
+    gaps = [(a, b) for a, b in runs(mask.sum(1) < 3) if b - a >= 0.015 * h]
+    for (a, b), (c, d), (e, f) in zip(gaps, gaps[1:], gaps[2:]):
+        if not (0.03 * h < c - b < 0.34 * h and 0.008 * h < e - d < 0.045 * h):
+            continue
+        known = any(abs(t - d) < 0.008 * h for t, _ in page.captions)
+        if not known and (e - d > 0.021 * h or f - e < 0.025 * h):
+            continue
+        # Reject text and pseudocode, even when a cross-reference starts a line.
+        if any(
+            x2 - x > 0.46 * w and b <= (y + y2) / 2 < c
+            for x, y, x2, y2 in page.text_boxes
+        ):
+            continue
+        area = mask[b:c]
+        cols = np.flatnonzero(area.any(0))
+        label = np.flatnonzero(mask[d:e].any(0))
+        if not len(cols) or not len(label):
+            continue
+        # A speck far outside an otherwise centered network is not a node.
+        spans = runs(area.any(0))
+        while (
+            len(spans) > 1
+            and spans[1][0] - spans[0][1] > 0.12 * w
+            and spans[0][1] - spans[0][0] < 0.02 * w
+        ):
+            spans.pop(0)
+        left, right = spans[0][0], spans[-1][1]
+        if (
+            right - left > 0.72 * w
+            or right - left < 0.09 * w
+            or abs(left + right - int(label[0] + label[-1])) > 0.18 * w
+        ):
+            continue
+        stats = cv2.connectedComponentsWithStats(area.astype("uint8"))[2][1:].tolist()
+        shapes = [(u, v) for x, y, u, v, n in stats if u > 0.10 * w and v > 0.03 * h]
+        branches = sum(u > 0.04 * w and v > 0.024 * h for x, y, u, v, n in stats)
+        if known:
+            if not (
+                shapes
+                or branches >= 2
+                or (
+                    any(u > 0.08 * w and v > 0.014 * h for x, y, u, v, n in stats)
+                    and sum(v > 0.035 * h for x, y, u, v, n in stats) >= 2
+                )
+            ):
+                continue
+        elif not (
+            page.captions
+            and c - b > 0.055 * h
+            and (branches >= 3 or any(u > 0.16 * w and v > 0.08 * h for u, v in shapes))
+        ):
+            continue
+        yield Region(
+            "figure",
+            (max(0, left - 7), (a + b) // 2, min(w, right + 7), (c + d) // 2),
+            "sparse_caption",
+        )
+
+
 def graphics(page, mask):
     found = []
     for reg in [
         *(Region("figure", box, "pdf") for box in page.figures),
         *grid_regions(mask),
+        *compact_diagrams(mask),
         *([] if vertical(mask) else pictures(page.image, mask)),
     ]:
         if not any(overlap(reg.box, old.box) > 0.5 for old in found):
             found.append(reg)
+    if not found and page.captions:
+        found.extend(sparse_diagrams(page, mask))
     return sorted(found, key=lambda r: r.box[1])
 
 
@@ -198,7 +412,7 @@ def vertical(mask):
     )
 
 
-def visual_checks(page, mask):
+def visual_checks(page, mask, *, candidates=None):
     """Inspect raw components independently of the layout/crop decisions."""
     h, w = mask.shape
     for box in page.figures:
@@ -209,6 +423,8 @@ def visual_checks(page, mask):
             continue
         region = labels[y : y + b, x : x + a] == index
         # Ignore bare rectangles. A chart or an illustration has interior ink.
+        if candidates is not None:
+            candidates.append((x, y, x + a, y + b))
         if (
             pixels > 2 * (a + b)
             and region[b // 8 : -b // 8, a // 8 : -a // 8].mean() > 0.01
@@ -248,8 +464,39 @@ def layout(page, *, evidence=None):
     image = page.image
     mask = foreground(image)
     strong = foreground(image, faint=False)
+    # Sparse isolated scanner specks are not words. Retain the full page
+    # as evidence and never use this shortcut on a text/figure-bearing page.
+    if (
+        evidence is not None
+        and min(image.size) >= 800
+        and not page.figures
+        and not page.text_boxes
+        and mask.sum() <= 20
+    ):
+        gray = np.asarray(image.convert("L"))
+        dark = gray < 253
+        if 0 < dark.sum() < gray.size * 0.007 and (gray < 245).sum() > 100:
+            stats = cv2.connectedComponentsWithStats(dark.astype("uint8"))[2][1:]
+            if (
+                len(stats) > 50
+                and stats[:, 4].max() <= 40
+                and max(stats[:, 2].max(), stats[:, 3].max()) <= 12
+            ):
+                evidence.update(scanNoise=True, visualChecks=[], background=[])
+                return
+    components = []
+    checks = list(visual_checks(page, strong, candidates=components))
+    if components and page.text_boxes and (page.captions or page.tiles):
+        figures = diagram_boxes(
+            strong, components, page.captions, page.figures, page.tiles, page.text_boxes
+        )
+        if figures != page.figures:
+            page = replace(page, figures=figures)
+            checks = [dict(box=list(box), basis="pdf") for box in figures] + [
+                check for check in checks if check["basis"] == "connected_ink"
+            ]
     if evidence is not None:
-        evidence["visualChecks"] = list(visual_checks(page, strong))
+        evidence["visualChecks"] = checks
         note = marginal_note(strong)
         if note:
             evidence["marginBox"] = note
@@ -284,8 +531,93 @@ def layout(page, *, evidence=None):
                 bands[-1][0] > h * 0.86 and bands[-1][0] - bands[-2][1] > h * 0.012,
             ]
     boxes = graphics(page, strong)
+    # Separate a substantive marginal column before passing the body to OCR.
+    # Require an actual gutter and several lines alongside a wider text block.
+    w, h = image.size
+    notes = []
+    upright_columns = not vertical(strong)
+    if upright_columns:
+        for flip in (False, True):
+            rects = [
+                (w - u, t, w - x, b) if flip else (x, t, u, b)
+                for x, t, u, b in page.text_boxes
+            ]
+            wide = [(x, t, b) for x, t, u, b in rects if u - x > 0.4 * w]
+            if not wide:
+                continue
+            edge = int(np.median([x for x, t, b in wide]))
+            if not 0.18 * w < edge < 0.4 * w:
+                continue
+            narrow = [
+                (x, t, u, b)
+                for x, t, u, b in rects
+                if u <= edge - 0.009 * w
+                and u - x > 0.06 * w
+                and (
+                    any(t < end and b > start for _, start, end in wide)
+                    or (
+                        boxes
+                        and x < 0.18 * w
+                        and 0.09 * w < u - x < 0.2 * w
+                        and u > edge - 0.065 * w
+                        and b - t > 0.025 * h
+                        and (
+                            any(
+                                lft >= edge and start < b and end > t
+                                for lft, start, _, end in rects
+                            )
+                            or any(r.box[1] <= t and b <= r.box[3] for r in boxes)
+                        )
+                    )
+                )
+            ]
+            if not narrow:
+                continue
+            left = min(r[0] for r in narrow)
+            right = max(r[2] for r in narrow)
+            top = max(0, min(r[1] for r in narrow) - 3)
+            bottom = min(h, max(r[3] for r in narrow) + 3)
+            # A final short line (e.g. a threshold or citation) may end well
+            # before the gutter and not overlap any line of the main column.
+            for x, t, u, b in sorted(rects, key=lambda rect: rect[1]):
+                if (
+                    bottom - 3 <= t <= bottom + 0.012 * h
+                    and left - 3 <= x <= left + 0.025 * w
+                    and u <= right + 3
+                    and b - t <= 0.025 * h
+                ):
+                    bottom = min(h, max(bottom, b + 3))
+            stripe = strong[:, ::-1] if flip else strong
+            # A gutter starting just below a shared heading can be a table
+            # column. Require separation one line above the first note too.
+            gutter_top = max(0, top - round(0.012 * h))
+            if (
+                bottom - top < (0.04 if boxes else 0.05) * h
+                or not any(
+                    v - t >= 0.007 * w
+                    for t, v in runs(~stripe[gutter_top:bottom, right:edge].any(0))
+                )
+                or len(runs(stripe[top:bottom, left:right].sum(1) > 3)) < 3
+            ):
+                continue
+            # Include short continuations that may lack a PDF text box.
+            a, d = max(0, left - w // 32), right + 3
+            box = (w - d, top, w - a, bottom) if flip else (a, top, d, bottom)
+            if not any(
+                overlap(box, r.box) > 0.1
+                and strong[
+                    max(top, r.box[1]) : min(bottom, r.box[3]),
+                    max(box[0], r.box[0]) : min(box[2], r.box[2]),
+                ].any()
+                for r in boxes
+            ) and not any(
+                overlap(box, r) > 0.05 for r in page.text_boxes if r[2] - r[0] > 0.3 * w
+            ):
+                notes.append(Region("sidebar", box, "margin_column"))
+    # A white stripe created by erasing a figure is not a real gutter.
+    original = mask.copy()
     text = image.copy()
-    for r in boxes:
+    for r in boxes + notes:
         if r.basis == "axes":
             _, t, _, v = r.box
             if not strong[t:v, : r.box[0]].any() and not strong[t:v, r.box[2] :].any():
@@ -301,17 +633,29 @@ def layout(page, *, evidence=None):
     is_vertical = not boxes and vertical(mask)
     if is_vertical and evidence is not None:
         evidence["sideColumn"] = side_column(strong)
-    columns = [(0, w)]
-    if not boxes and not is_vertical:
-        for left, right in runs(~mask.any(0)):
-            mid = (left + right) // 2
-            if right - left < 0.045 * w or not 0.36 * w < mid < 0.64 * w:
-                continue
-            if all(len(runs(m.any(1))) >= 3 for m in (mask[:, :left], mask[:, right:])):
-                columns = [(0, mid), (mid, w)]
-                break
 
-    def paragraph(x0, x1, y, stop):
+    def gutter(top, bottom):
+        for left, right in runs(~original[top:bottom].any(0)):
+            mid = (left + right) // 2
+            if right - left < 0.015 * w or not 0.36 * w < mid < 0.64 * w:
+                continue
+            if any(
+                x < mid < u and t < bottom and v > top
+                for x, t, u, v in (r.box for r in boxes + notes)
+            ):
+                continue
+            body = mask[top:bottom]
+            if all(len(runs(m.any(1))) >= 3 for m in (body[:, :left], body[:, right:])):
+                return mid
+
+    horizontal = not is_vertical and upright_columns
+    mid = gutter(0, h) if horizontal else None
+    local_columns = horizontal and not mid
+    columns = [(0, mid), (mid, w)] if mid else [(0, w)]
+    if mid and evidence is not None:
+        evidence["columnSplit"] = mid
+
+    def block(x0, x1, y, stop):
         area = mask[y:stop, x0:x1]
         if not area.any():
             return
@@ -324,14 +668,102 @@ def layout(page, *, evidence=None):
             text.crop(box),
         )
 
+    def body_limits(top, bottom, split):
+        # A right-side header or left-side folio belongs outside both columns.
+        lines = [
+            (top + a, top + b)
+            for a, b in runs(strong[top:bottom].any(1))
+            if b - a >= 5
+        ]
+        if len(lines) < 3:
+            return top, bottom
+        first, last = lines[0][1], lines[-1][0]
+        if (
+            first < h * 0.14
+            and lines[1][0] - first > h * 0.012
+            and not strong[top:first, :split].any()
+        ):
+            top = (first + lines[1][0]) // 2
+        if (
+            last > h * 0.86
+            and last - lines[-2][1] > h * 0.012
+            and not strong[last : lines[-1][1], split:].any()
+        ):
+            bottom = (last + lines[-2][1]) // 2
+        return top, bottom
+
+    def paragraph(x0, x1, y, stop):
+        # A spanning figure, heading or caption can interrupt the gutter.
+        # Keep a shared edge line intact and read the body one column at a time.
+        if local_columns:
+            lines = runs(mask[y:stop].any(1))
+            if len(lines) >= 3:
+                for start, end in (
+                    (y, stop),
+                    (y + lines[1][0], stop),
+                    (y, y + lines[-2][1]),
+                ):
+                    split = gutter(start, end)
+                    if split:
+                        start, end = body_limits(start, end, split)
+                        yield from block(x0, x1, y, start)
+                        yield from block(x0, split, start, end)
+                        yield from block(split, x1, start, end)
+                        yield from block(x0, x1, end, stop)
+                        return
+        for reg, crop in block(x0, x1, y, stop):
+            if pending:
+                reg.basis = "wrap_continuation"
+            yield reg, crop
+
+    top, bottom = body_limits(0, h, mid) if mid else (0, h)
+    yield from block(0, w, 0, top)
     for x0, x1 in columns:
-        y = 0
-        for r in boxes:
+        y = top
+        pending = []
+        local = [r for r in boxes if x0 <= r.box[0] < x1]
+        for r in local:
             left, t, u, v = r.box
-            stop = v if (mask[t:v, x0:x1].sum(1) > 4).sum() > 4 else t
+            inset = (mask[t:v, x0:x1].sum(1) > 4).sum() > 4
+            if inset:
+                local_columns = False  # Text wrapping a figure is not a second column.
+            stop = v if inset else t
+            # Finish the crossing line first. If the photo hides the next
+            # gap, back up. Prefer boundaries outside known captions.
+            if inset and v < h and mask[v - 1 : v + 1, x0:x1].any(1).all():
+                radius = max(12, h // 32)
+                start = max(y, t, v - radius)
+                cap = min(
+                    [h, v + radius]
+                    + [other.box[1] for other in local if other.box[1] >= v]
+                )
+                gaps = runs(~mask[start:cap, x0:x1].any(1))
+                cuts = (start + a for a, b in gaps if b - a >= 2)
+                stop = min(
+                    cuts,
+                    key=lambda cut: (
+                        any(top < cut < bottom for top, bottom in page.captions),
+                        cut < v,
+                        abs(cut - v),
+                    ),
+                    default=v,
+                )
             if stop > y:
                 yield from paragraph(x0, x1, y, stop)
+            y = max(y, stop if inset else v)
+            # Keep OCR crops intact, but postpone inset images until the
+            # next standalone block or the end of this column.
+            if inset and r.kind == "figure":
+                pending.append(r)
+                continue
+            for figure in pending:
+                yield figure, image.crop(figure.box)
+            pending.clear()
             yield r, image.crop(r.box)
-            y = max(y, v)
-        if y < h:
-            yield from paragraph(x0, x1, y, h)
+        if y < bottom:
+            yield from paragraph(x0, x1, y, bottom)
+        for figure in pending:
+            yield figure, image.crop(figure.box)
+    yield from block(0, w, bottom, h)
+    for note in notes:
+        yield note, image.crop(note.box)

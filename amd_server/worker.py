@@ -45,7 +45,7 @@ def execute(engine, row):
             result = journal.load(row, page.number)
             if result is None:
                 print("compute", row["attempt"], page.number, flush=True)
-                result = process_page(engine, page)
+                result = process_page(engine, page, allow_partial=row["pages"] > 1)
                 journal.save(row, page.number, result)
             yield page.number, result
 

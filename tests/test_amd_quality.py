@@ -65,7 +65,11 @@ class Quality(unittest.TestCase):
     def test_photo_and_line_graph(self):
         result = book.process_page(Reader("Fig. 3 Chart"), chart(True))
         regs = result.evidence["regions"]
-        self.assertEqual([r["basis"] for r in regs], ["pdf", "axes", "strokes"])
+        self.assertEqual(
+            [r["basis"] for r in regs], ["pdf", "axes", "strokes", "caption"]
+        )
+        self.assertIn(result.evidence["figureSource"], result.text)
+        self.assertEqual(regs[-1]["box"], [0, 0, 620, 760])
         self.assertTrue(book.covers(regs[1]["box"], (120, 235, 530, 480)))
         self.assertEqual(book.publish([(1, result)], 1, self.path), 0)
         with ZipFile(self.path) as z:
@@ -103,7 +107,7 @@ class Quality(unittest.TestCase):
         result = book.process_page(Reader("图（2.4）  图（2.5）"), page)
         self.assertEqual(
             [r["kind"] for r in result.evidence["regions"]],
-            ["figure", "figure", "text"],
+            ["figure", "figure", "text", "source"],
         )
         self.assertEqual(
             [r["box"][0] for r in result.evidence["regions"][:2]], [138, 310]
@@ -189,8 +193,11 @@ class Quality(unittest.TestCase):
 
     def test_footnote_formula_and_independent_questions(self):
         body = "第三章 例题\n" + r"\(\underset{\cdot}{近}\)处\(^{①}\)" + "\n①注释"
-        self.assertEqual(quality.normalize(body), "## 第三章 例题\n\n近处①\n①注释")
-        self.assertEqual(quality.normalize("\\(y=1+\\)\n\\(x\\)"), r"\(y=1+x\)")
+        self.assertEqual(
+            quality.normalize(body), "## 第三章 例题\n\n" + body.split("\n", 1)[1]
+        )
+        equation = r"\(y=1+\)" + "\n" + r"\(x\)"
+        self.assertEqual(quality.normalize(equation), equation)
         for original in ["\\(x+\\)\n\\(y\\)", "\\(x=3+\\)\n(2) \\(y\\)"]:
             self.assertEqual(quality.normalize(original), original)
 
@@ -205,10 +212,7 @@ class Quality(unittest.TestCase):
         records = [dict(issues=[], regions=[]) for _ in texts]
         records[0]["regions"] = [dict(kind="figure")]
         quality.reconcile(records, texts)
-        self.assertEqual(
-            [r.get("unmatchedFigures") for r in records],
-            [None, None, ["2"], None, ["4.1"]],
-        )
+        self.assertTrue(all(not row["issues"] for row in records))
 
     def test_alternating_headers_and_continued_note(self):
         bodies = [
@@ -316,8 +320,8 @@ class Recovery(unittest.TestCase):
         ):
             pipeline.run(Fake(), until_idle=True)
         st = service.status(self.task, "owner")
-        self.assertEqual((st["state"], st["reviewPages"]), ("ready", 1))
+        self.assertEqual((st["state"], st["reviewPages"]), ("ready", 0))
         path = service.directory(self.task) / "result.zip"
         with ZipFile(path) as z:
-            self.assertIn("figure_reference", z.read("quality.md").decode())
+            self.assertNotIn("figure_reference", z.read("quality.md").decode())
             self.assertTrue(json.loads(z.read("pages.json"))[0]["reviewImages"])

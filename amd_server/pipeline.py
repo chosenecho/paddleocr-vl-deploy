@@ -96,18 +96,28 @@ class Reader:
         return answer
 
 
-def page_job(cpu, queue, row, n, root):
+def page_job(cpu, queue, row, n, root, cache=None):
     if journal.load(row, n) is not None:
         event("reuse", task=row["id"], page=n)
         return
     try:
+        if cache is not None:
+            saved = cache.restore(n)
+            if saved is not None:
+                journal.save(row, n, saved)
+                event("restore", task=row["id"], page=n)
+                return
         page, start, end = cpu.submit(prepare, root / row["source"], n).result()
     finally:
         queue.prepared.put((row["id"], n))
     event("prepare", task=row["id"], page=n, start=start, end=end)
-    result = process_page(Reader(queue, row, n), page)
+    result = process_page(Reader(queue, row, n), page, allow_partial=row["pages"] > 1)
     start = clock()
     journal.save(row, n, result)
+    if cache is not None and not {"text_incomplete", "coverage_short"}.intersection(
+        result.issues
+    ):
+        cache.mirror(row, n)
     event("save", task=row["id"], page=n, start=start, end=clock())
 
 
@@ -274,7 +284,7 @@ class Book:
     error: Exception | None = None
 
 
-def run(engine, *, until_idle=False, drain=lambda: False):
+def run(engine, *, until_idle=False, drain=lambda: False, caches=None):
     from .worker import claim, update
 
     policy = Policy()
@@ -323,7 +333,8 @@ def run(engine, *, until_idle=False, drain=lambda: False):
                 skipped += 1
                 continue
             root = service.directory(row["id"])
-            future = writers.submit(page_job, cpu, queue, row, b.next_page, root)
+            cache = caches.get(row["id"]) if caches else None
+            future = writers.submit(page_job, cpu, queue, row, b.next_page, root, cache)
             future.page_key = (row["id"], b.next_page)
             preparing.add(future.page_key)
             jobs[future] = (b, size)

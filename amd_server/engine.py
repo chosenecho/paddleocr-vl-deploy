@@ -1,4 +1,4 @@
-"""Resident ROCm inference. Only the device process constructs Engine."""
+"""Resident GPU inference. Only the device process constructs Engine."""
 
 import json
 import re
@@ -35,19 +35,23 @@ def single_image(path):
 
 
 class DeviceUnavailable(RuntimeError):
-    """The installed PyTorch build cannot access an AMD device."""
+    """The installed PyTorch build cannot access the requested GPU."""
 
 
 class Engine:
-    def __init__(self, directory):
+    def __init__(self, directory, *, backend="rocm"):
         self.ready = False
         root = Path(directory)
         if not (root / "model.safetensors").is_file():
             raise FileNotFoundError("Missing local model.safetensors")
         import torch
 
-        if not torch.version.hip or not torch.cuda.is_available():
-            raise DeviceUnavailable("ROCm device unavailable")
+        if backend not in ("rocm", "cuda"):
+            raise ValueError("Unknown GPU backend")
+        runtime = torch.version.hip if backend == "rocm" else torch.version.cuda
+        label = "ROCm" if backend == "rocm" else "CUDA"
+        if not runtime or not torch.cuda.is_available():
+            raise DeviceUnavailable(f"{label} device unavailable")
         from transformers import AutoProcessor, AutoModelForImageTextToText
         from PIL import Image, ImageDraw
 
@@ -58,7 +62,7 @@ class Engine:
         # with a tiny BF16 operation before allocating model weights.
         value = torch.ones((16, 16), device=self.device, dtype=torch.bfloat16)
         if (value @ value)[0, 0].item() != 16:
-            raise DeviceUnavailable("ROCm BF16 self-check failed")
+            raise DeviceUnavailable(f"{label} BF16 self-check failed")
         self.processor = AutoProcessor.from_pretrained(root, local_files_only=True)
         self.model = (
             AutoModelForImageTextToText.from_pretrained(
@@ -82,7 +86,7 @@ class Engine:
             gpu=torch.cuda.get_device_name(),
             architecture=getattr(props, "gcnArchName", None),
             hip=torch.version.hip,
-            torch=torch.__version__,
+            torch=str(torch.__version__),
             device=str(self.device),
             precision="bf16",
             attention="sdpa",
@@ -90,6 +94,9 @@ class Engine:
             totalBytes=total,
             freeBytes=free,
         )
+        if backend == "cuda":
+            self.info["cuda"] = runtime
+            self.info["architecture"] = f"sm_{props.major}{props.minor}"
         self.ready = True
 
     def read(self, image, limit=1024):

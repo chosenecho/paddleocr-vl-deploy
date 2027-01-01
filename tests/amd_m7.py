@@ -104,7 +104,7 @@ def main(source, destination, *, uninterrupted=False):
             records = json.loads(archive.read("pages.json"))
             assert all(row["regions"] for row in records)
             assert status["reviewPages"] == sum(
-                bool(set(row["issues"]) - {"blank"}) for row in records
+                row["reviewLevel"] in ("required", "check") for row in records
             )
         print("M7_OK", status, "seconds", round(time.monotonic() - start), flush=True)
     finally:

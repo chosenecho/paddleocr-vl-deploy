@@ -27,14 +27,6 @@ class PageResult:
 
 
 def normalize(text):
-    # Limit cleanup to the observed inline emphasis and superscript forms.
-    text = re.sub(r"\\\(\\underset\{\\cdot\}\{([一-鿿])\}\\\)", r"\1", text)
-    text = re.sub(r"\\\(\^\{([①-⑳])\}\\\)", r"\1", text)
-    text = re.sub(
-        r"(\\\([^()\n]*=[^\n]*?[+−-])\\\)[ \t]*\n[ \t]*\\\((?=[a-zA-Z0-9\\])",
-        r"\1",
-        text,
-    )
     return re.sub(
         r"(?m)^(第[一二三四五六七八九十百零〇\d]+章[ 　]+[^。！？\n]{1,40})$",
         r"\n## \1\n",
@@ -44,7 +36,7 @@ def normalize(text):
 
 def read_grid(engine, page, grid, uncertain):
     xs, ys = grid
-    if (len(xs) - 1) * (len(ys) - 1) > 100:
+    if (len(xs) - 1) * (len(ys) - 1) > 25:
         return None
     mask = foreground(page.image, faint=False)
     # A missing divider can indicate merged cells even in an otherwise regular grid.
@@ -72,29 +64,22 @@ def read_grid(engine, page, grid, uncertain):
                 row.append("")
                 continue
             try:
-                text, flags = recognize(
-                    engine, page.image.crop((left + 4, t + 4, u - 4, d - 4)), 128
-                )
+                cell = page.image.crop((left + 4, t + 4, u - 4, d - 4))
+                text, flags = recognize(engine, cell, 128, retry=False)
             except ValueError:
                 return None
             if not text or "\n" in text or set(flags) - {"low_text"}:
                 return None
-            text = re.sub(r"\\\(\\underline\{\\text\{([^{}]+)\}\}\\\)", r"\1", text)
             row.append(text.replace("|", r"\|"))
         rows.append(row)
     rows.insert(1, ["---"] * (len(xs) - 1))
     return "\n".join("| " + " | ".join(row) + " |" for row in rows)
 
 
-def mark(record, code, region=None):
-    if code not in record["issues"]:
-        record["issues"].append(code)
-    if region is not None:
-        if code not in region.setdefault("issues", []):
-            region["issues"].append(code)
-
-
 MESSAGES = {
+    "text_incomplete": "局部识别失败，正文中已保留原图链接，请人工补录",
+    "image_only": "整页仅有图片，缺少可检索文字，请核对原页",
+    "sidebar_review": "旁注单独识别并列在页末，请核对位置与内容",
     "figure_reference": "图号未与附近插图对应，请核对原页和跨页引用",
     "table_image": "表格结构无法可靠恢复，已保留原表裁图",
     "table_cell": "格内仅见微弱笔画，暂留空，请对照原表（行号含表头）",
@@ -108,12 +93,8 @@ MESSAGES = {
     "margin_review": "页角有成组短行，可能是手写旁注或馆藏标记，请核对与标题的分界",
 }
 FIGURE = r"(?:图|圖|\bFig(?:ure)?\.?)[ \t]*[（(]?([0-9]+(?:[.\-－][0-9]+)*)"
-CITE = re.compile(FIGURE, re.I)
 CAPTION = re.compile(
     r"(?im)^[ \t]*(?:#+[ \t]*)?" + FIGURE + r"(?![\d.]*\d|所示|显示|中)"
-)
-CHAPTER = re.compile(
-    r"(?im)^\s*(?:#+\s*)?(?:第[一二三四五六七八九十百零〇\d]+章|chapter\s+\d+)"
 )
 
 
@@ -163,9 +144,6 @@ def reconcile(records, bodies):
                 if printed:
                     numbers[i, pos] = printed
                     edges[pos, title] += 1
-    chapters = []
-    chapter = 0
-    captions = []
     for i, (record, body) in enumerate(zip(records, bodies, strict=True)):
         lines = body.splitlines()
         for pos in (0, -1):
@@ -205,45 +183,100 @@ def reconcile(records, bodies):
                 continue
             lines[pos] = ""
         bodies[i] = "\n".join(lines).strip()
-        if CHAPTER.search(bodies[i]):
-            chapter += 1
-        chapters.append(chapter)
-        labels = set(CAPTION.findall(bodies[i]))
-        for line in bodies[i].splitlines():
-            if CAPTION.match(line) and not CITE.sub("", line).strip(" \t)）"):
-                labels.update(CITE.findall(line))
-        captions.append(labels)
-    for i, (record, body) in enumerate(zip(records, bodies, strict=True)):
-        nearby = [
-            j
-            for j in range(max(0, i - 1), min(i + 2, len(records)))
-            if chapters[i] == chapters[j]
-        ]
 
-        def has_figure(j):
-            return any(r["kind"] == "figure" for r in records[j].get("regions", []))
 
-        prose = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", body)
-        for label in dict.fromkeys(CITE.findall(prose)):
-            if not any(
-                label in captions[j]
-                and (
-                    has_figure(j)
-                    or any(
-                        abs(k - j) == 1 and has_figure(k) and not captions[k]
-                        for k in nearby
-                    )
-                )
-                for j in nearby
-            ):
-                mark(record, "figure_reference")
-                for r in record.get("regions", []):
-                    if label in r.get("references", []):
-                        mark(record, "figure_reference", r)
-                record.setdefault("unmatchedFigures", []).append(label)
+URGENT = {"text_incomplete", "coverage_short", "image_only", "repetition"}
+INFORMATION = {
+    "low_text",
+    "figure_source",
+    "blank",
+    "scan_noise",
+    "sidebar_review",
+    "split_review",
+}
+
+
+def classify(records):
+    for row in records:
+        codes = set(row["issues"])
+        attention = codes - INFORMATION
+        row["reviewReasons"] = sorted(attention)
+        row["reviewLevel"] = (
+            "required"
+            if attention & URGENT
+            else "check"
+            if attention
+            else "info"
+            if codes
+            else "ok"
+        )
+
+
+def needs_review(record):
+    return record["reviewLevel"] in ("required", "check")
 
 
 def report(records):
+    if not records or "reviewLevel" not in records[0]:
+        return legacy_report(records)
+    labels = {
+        **MESSAGES,
+        "coverage_short": "识别文字明显少于原文字层，需检查缺段",
+        "scan_noise": "仅有零散扫描噪点，已留原图",
+    }
+    lines = [
+        "# 质量报告",
+        "",
+        f"共 {len(records)} 页，待复核 {sum(map(needs_review, records))} 页。页码按原文件顺序。",
+        "",
+    ]
+    for level, title in [
+        ("required", "优先处理 · 正文可能缺失"),
+        ("check", "建议核对 · 版面或内容存疑"),
+    ]:
+        group = [r for r in records if r["reviewLevel"] == level]
+        lines.extend([f"## {title}（{len(group)} 页）", ""])
+        for r in group:
+            reasons = r["reviewReasons"]
+            n = r["page"]
+            lines.append(f"### 第 {n} 页")
+            for code in reasons:
+                lines.append(f"- {labels.get(code, code)}（{code}）")
+                for reg in r.get("regions", []):
+                    if code in reg.get("issues", []):
+                        if reg.get("uncertainCells"):
+                            lines.append(
+                                "  - 待核对单元格 " + str(reg["uncertainCells"])
+                            )
+                        if reg.get("review") or reg.get("image"):
+                            name = reg.get("review") or reg["image"]
+                            lines.append(f"  - [查看区域 {reg['box']}]({name})")
+            lines.append("")
+    lines.extend(["## 自动处理记录（不计入待复核）", ""])
+    source_only = [
+        str(r["page"]) for r in records
+        if r.get("figureSource") and not r.get("images")
+    ]
+    if source_only:
+        lines.append("- 有图题线索，未单独导出图片，已保留原页。页码 " + "、".join(source_only))
+    for code, title in [
+        ("low_text", "识别文字较短"),
+        ("sidebar_review", "旁注已单独提取"),
+        ("split_review", "文字已分段拼接"),
+        ("figure_source", "有图题线索，正文已附原页"),
+        ("scan_noise", "扫描噪点已保留原图"),
+        ("blank", "空白页"),
+    ]:
+        count = sum(
+            code in r["issues"] and code not in r["reviewReasons"] for r in records
+        )
+        if count:
+            lines.append(f"- {title} {count} 页")
+    lines.append("\n各页的完整标记、区域和附件路径见 [页码索引](pages.json)。")
+    return "\n".join(lines)
+
+
+def legacy_report(records):
     lines = ["# 质量报告"]
     for record in records:
         n = record["page"]

@@ -40,3 +40,45 @@ python tools/check.py
 - 快速检查覆盖 Markdown 行内相对链接和标题锚点、常见私有数据文件与明文凭据特征。它不能识别所有秘密，提交前仍需核对文件清单。
 - 完整检查在临时目录创建新虚拟环境。核对 book-v1 指南、OpenAPI、任务示例和响应字段，运行 CPU 回归，检查部署包内文件及两次构建的哈希。Linux 还会检查部署脚本语法。
 - 分支推送、拉取请求及手动触发会在 Windows 和 Ubuntu 运行同一入口。日常检查不连接算力机，不发布产物。真机验收按需单独运行。
+
+## Modal 私有部署测试
+
+已登录 Modal 的环境中，在仓库根目录运行以下命令。第一条会创建或更新当前工作区的同名应用，第二条只调用已部署的函数。构建和 GPU 调用可能产生费用。
+
+~~~powershell
+uvx --from modal==1.7.1 modal deploy deploy/modal_ocr.py
+uv run --with modal==1.7.1 --with pymupdf==1.26.7 deploy/modal_smoke.py
+~~~
+
+[部署入口](deploy/modal_ocr.py) 使用单个 NVIDIA L4 容器，空闲缩容窗口设为 10 秒。私有应用 `paddleocr-vl-book-test` 的 `recognize` 函数接收文件字节和 MIME 类型，在容器内通过 FastAPI TestClient 调用任务接口，返回 ZIP、任务状态、设备信息及两段耗时（秒）。单次调用时限为 2 小时。同一容器复用模型。原件和数据库使用临时目录，调用结束后清理。没有对外 HTTP 地址，现有扫描客户端仍连接原服务。
+
+[冒烟测试](deploy/modal_smoke.py) 会生成两页中英文 PDF，检查 ZIP 校验和、页码及正文顺序。重复执行会覆盖本地的 `output/modal.pdf` 和 `output/modal.zip`。成功时打印 `PASS`。
+
+
+### 断点恢复和指定页重跑
+
+默认调用不跨任务保存页面。要恢复长任务，调用方应在首次提交之前生成随机的 `resume_key` 并安全保存。重试时传入相同的文件字节、MIME 类型和密钥。服务用这三项和检查点版本区分任务。检查点只在当前 Modal 工作区的私有 Volume 上保存，包含 OCR 文字和图片。不要把密钥写进日志。
+
+~~~python
+import modal
+import secrets
+from pathlib import Path
+
+ocr = modal.Function.from_name("paddleocr-vl-book-test", "recognize")
+data = Path("sample.pdf").read_bytes()
+key = secrets.token_hex(32)  # 实际应用需在请求前持久化，恢复时读取原值
+archive, status, info, *_ = ocr.remote(
+    data, "application/pdf", resume_key=key, retain=True
+)
+Path("first.zip").write_bytes(archive)
+# 保持文件不变，只重算 PDF 的第 10 页，同时重新生成整本结果包。
+archive, status, info, *_ = ocr.remote(
+    data, "application/pdf", resume_key=key, retry_pages=(10,)
+)
+Path("revised.zip").write_bytes(archive)
+print(info["restoredPages"])
+~~~
+
+启用恢复后，首个有效页面完成时提交检查点，后续按约 30 秒间隔和任务结束时提交。中断后可能需要重算最近尚未提交的页面。损坏或含有 `text_incomplete` 的页面会重新识别。默认在服务端成功生成、校验并确认 ZIP 后清理检查点，此时客户端可能仍在下载。需要跨下载失败重领或后续修订时用 `retain=True`。保留的检查点和中断任务没有定期清理机制，使用相同参数再次成功调用并省略 `retain` 即可清理，或由工作区管理员清理专用 Volume。长书仍应预留下载和打包时间。
+
+多页任务允许对局部无法识别的文字保留原图并继续。使用结果前应检查 `reviewPages` 和 ZIP 中的 `quality.md`，详见[任务交付说明](docs/BOOK_API.md)。
